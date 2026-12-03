@@ -118,11 +118,30 @@ fn only_a_played_match_with_a_winning_score_is_accepted() {
 }
 
 #[test]
-fn table_that_does_not_add_up_is_left_alone() {
+fn a_points_deduction_stays_when_a_match_is_rescored() {
     let dir = TempDir::new("league_deduction");
     let mut deducted = table_before();
     deducted[0][2] = 0x0400_0205;
     let mut game = league_save(&dir, deducted);
+    game.league().unwrap();
+    game.set_league_win(AWAY_LOSS, 4, 3).unwrap();
+    // As in the plain case, B keeps the point it lost.
+    let after = [
+        [team_ref(1), 1, 0x0400_0205, 0x0200_0002, 1],
+        [team_ref(0), 2, 0x0400_4103, 0x0200_4004, 4],
+        [team_ref(3), 3, 0x0010_4001, 0x0200_6005, 2],
+        [team_ref(2), 4, 0x0010_4001, 0x0200_3002, 0],
+    ];
+    assert_eq!(table(&game), after);
+}
+
+#[test]
+fn a_table_without_the_match_in_its_rows_is_left_alone() {
+    let dir = TempDir::new("league_missing");
+    let mut missing = table_before();
+    // A's row counts none of its matches.
+    (missing[3][2], missing[3][3], missing[3][4]) = (0, 0, 0);
+    let mut game = league_save(&dir, missing);
     game.league().unwrap();
     let before = game.data.clone();
     assert!(game.set_league_win(AWAY_LOSS, 4, 3).is_err());

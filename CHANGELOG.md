@@ -2,6 +2,37 @@
 
 Each release on GitHub shows the section for its version.
 
+## Unreleased
+
+### Added
+- Light and dark theme. The app starts light, the moon / sun button at the top switches it, and the choice is
+  remembered.
+- Icons on the four tabs and on the Save button. Check for updates is a circular-arrow button now.
+- Free agents who are in no squad at all can be signed: "No club or national team" now also lists them, and
+  players released in the game (for example Rabiot). Before, only national-team players without a club were
+  listed. Your club's youth players stay out of the list.
+- **Budget & manager** has a **Squad lists of other clubs** check. When clubs leave players out of their squad
+  list (shown as "---" in the game), **Repair squad lists** lists them all again.
+
+### Changed
+- Plainer wording across the app, with shorter sentences and button names without arrows or dots
+  (**Confirm transfer**, **Export CSV**, **Change setup**).
+- Larger text, taller table rows and darker secondary text, so small labels and numbers are easier to read.
+- New contracts and renewals run five seasons after the current one at most. Longer contracts were reported
+  to crash the game at a season change.
+- **Write into running game**: when the game doesn't match the save, the message also names the way around it
+  (save, exit to the main menu, use Save). When Windows refuses access although Boardroom runs as
+  administrator, it says that an antivirus is the usual cause.
+- **Make it a win** changes only the two clubs' rows in the table, by the difference between the old and the new
+  result. A table with a points deduction, or with matches the database counts without a result in the save, is
+  no longer refused, and the deduction stays.
+
+### Fixed
+- Sales, releases, moves between other clubs and signings that join right away now also update the club's
+  squad order (its Game Plan). Before, a moved player could show as "---" in the game's Squad List, and the
+  players after him in the squad could take the wrong places. A starter who leaves is replaced by the first
+  substitute of the same kind (goalkeeper or not), who also takes over his set pieces.
+
 ## v0.3.7
 
 ### Fixed
@@ -24,7 +55,7 @@ Each release on GitHub shows the section for its version.
   take it back from there. Budget changes now update that copy too, only when it holds the same amount.
 - Agreed deals no longer stop with an error when the game's news list (200 rows) is full: like the game, the
   oldest routine news item at least 60 days old is reused.
-- Writing into the running game finds the in-game date in GigaPack worlds, where it lies further in memory.
+- Writing into the running game finds the in-game date in very large saves, where it lies further in memory.
 
 ## v0.3.5
 

@@ -587,6 +587,169 @@ fn ai_move_takes_the_lowest_free_number_when_his_is_taken() {
     assert_eq!((u32_at(r, pdb::R_FROM_CLUB), r[pdb::R_STATE]), (team_ref(5), 4));
 }
 
+/// Coach record: squad order (40 places) and captain/set-piece takers (10).
+const PLAN_ORDER: usize = 0x220;
+const PLAN_TAKERS: usize = 0x248;
+
+/// Gives `club` its own manager (coach record `100 + club`) with this squad order and takers.
+fn with_plan(data: &mut [u8], club: usize, order: &[u8], takers: [u8; 10]) {
+    let coach = 100 + club;
+    let handle = [coach as u32, 0x2000 + coach as u32];
+    put_words(data, ml::TABLE_START + club * ml::RECORD_SIZE + ml::TEAM_COACH, &handle);
+    let record = ml::Layout::PLAIN.coaches() + coach * ml::COACH_RECORD;
+    put_words(data, record, &handle);
+    let mut places = order.to_vec();
+    places.resize(ml::MAX_ROSTER, 0xFF);
+    data[record + PLAN_ORDER..][..ml::MAX_ROSTER].copy_from_slice(&places);
+    data[record + PLAN_TAKERS..][..10].copy_from_slice(&takers);
+}
+
+/// The listed part of `club`'s squad order, then its takers.
+fn plan(game: &MasterLeague, club: usize) -> (Vec<u8>, Vec<u8>) {
+    let record = ml::Layout::PLAIN.coaches() + (100 + club) * ml::COACH_RECORD;
+    let places = &game.data[record + PLAN_ORDER..][..ml::MAX_ROSTER];
+    let listed = places.iter().take_while(|&&x| x != 0xFF).copied().collect();
+    (listed, game.data[record + PLAN_TAKERS..][..10].to_vec())
+}
+
+#[test]
+fn a_leaving_starter_is_replaced_from_the_bench_and_the_buyer_lists_the_new_player() {
+    let mut data = build_data(false);
+    let seller = [3, 0, 1, 4, 2, 5, 6, 7, 8, 9, 10, 15, 11, 12, 13, 14, 16, 17, 18, 19];
+    with_plan(&mut data, 5, &seller, [4, 4, 10, 0xFF, 2, 5, 6, 7, 8, 9]);
+    let buyer: Vec<u8> = (0..SQUAD as u8).collect();
+    with_plan(&mut data, 7, &buyer, [0; 10]);
+    let mut game = open_with(&TempDir::new("plan-move"), data);
+    let before = (plan(&game, 5), plan(&game, 7));
+    game.transfer(TransferRequest::new(Source::Club(5), 7, club_player(5, 4).player_id)).unwrap();
+    // His place in the XI goes to the first substitute (squad index 15, now 14);
+    // everyone after him in the squad moves up one index.
+    let order = vec![3, 0, 1, 14, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18];
+    assert_eq!(plan(&game, 5), (order, vec![14, 14, 9, 0xFF, 2, 4, 5, 6, 7, 8]));
+    assert_eq!(plan(&game, 7).0, (0..=SQUAD as u8).collect::<Vec<_>>(), "the new player is listed last");
+    game.undo().unwrap();
+    assert_eq!((plan(&game, 5), plan(&game, 7)), before);
+}
+
+#[test]
+fn a_leaving_goalkeeper_is_replaced_by_the_bench_goalkeeper() {
+    let mut data = build_data(false);
+    let order: Vec<u8> = (0..SQUAD as u8).collect();
+    with_plan(&mut data, 5, &order, [0xFF; 10]);
+    let mut game = open_with(&TempDir::new("plan-keeper"), data);
+    game.goalkeepers = [club_player(5, 0).player_id, club_player(5, 12).player_id].into();
+    game.transfer(TransferRequest::new(Source::Club(5), 7, club_player(5, 0).player_id)).unwrap();
+    // Substitute 11 is an outfield player; 12 (now 11) goes in goal.
+    let expected: Vec<u8> = [11].into_iter().chain(0..10).chain([10]).chain(12..19).collect();
+    assert_eq!(plan(&game, 5).0, expected);
+}
+
+#[test]
+fn a_short_squad_order_lists_every_player_after_a_signing() {
+    let mut data = build_data(false);
+    let listed: Vec<u8> = (0..15).collect();
+    with_plan(&mut data, 7, &listed, [0; 10]);
+    let mut game = open_with(&TempDir::new("plan-short"), data);
+    game.transfer(TransferRequest::new(Source::Club(5), 7, club_player(5, 1).player_id)).unwrap();
+    assert_eq!(plan(&game, 7).0, (0..=SQUAD as u8).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_squad_order_in_an_unknown_form_is_left_alone() {
+    let mut data = build_data(false);
+    let mut order: Vec<u8> = (0..SQUAD as u8).collect();
+    order[5] = 4;
+    with_plan(&mut data, 5, &order, [4; 10]);
+    let mut game = open_with(&TempDir::new("plan-unknown"), data);
+    let before = plan(&game, 5);
+    game.transfer(TransferRequest::new(Source::Club(5), 7, club_player(5, 4).player_id)).unwrap();
+    assert_eq!(plan(&game, 5), before);
+}
+
+#[test]
+fn broken_squad_lists_are_found_and_repaired() {
+    let mut data = build_data(false);
+    let short: Vec<u8> = (0..15).collect();
+    with_plan(&mut data, 5, &short, [0xFF; 10]);
+    // Index 20 is past the squad, 3 is listed twice and 4 not at all.
+    let mut loose: Vec<u8> = (0..SQUAD as u8).collect();
+    (loose[2], loose[4]) = (20, 3);
+    with_plan(&mut data, 7, &loose, [20, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let fine: Vec<u8> = (0..SQUAD as u8).rev().collect();
+    with_plan(&mut data, 8, &fine, [0xFF; 10]);
+    let mut game = open_with(&TempDir::new("plan-repair"), data);
+    let before = (plan(&game, 5), plan(&game, 7), plan(&game, 8));
+    assert_eq!(game.squad_order_issues(), [5, 7]);
+    game.repair_squad_orders().unwrap();
+    assert!(game.squad_order_issues().is_empty());
+    assert_eq!(plan(&game, 5).0, (0..SQUAD as u8).collect::<Vec<_>>());
+    // The gaps in the XI get the unlisted players; a taker past the squad moves to the first outfield starter.
+    let whole: Vec<u8> = (0..SQUAD as u8).collect();
+    assert_eq!(plan(&game, 7), (whole, vec![1, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]));
+    assert_eq!(plan(&game, 8), before.2, "a full list is left alone");
+    assert!(game.repair_squad_orders().is_err(), "nothing left to repair");
+    game.undo().unwrap();
+    assert_eq!((plan(&game, 5), plan(&game, 7), plan(&game, 8)), before);
+}
+
+/// Records with three more players outside every squad: a free agent, one the
+/// game released (old club kept, no contract) and a youth player of the managed club.
+fn with_unlisted_players() -> (Vec<u8>, [ml::Player; 3]) {
+    let mut records = player_records();
+    let unlisted = [950_000u32, 950_001, 950_002].map(|pid| ml::Player { internal_id: pid - 890_000, player_id: pid });
+    for (k, p) in unlisted.iter().enumerate() {
+        let o = record_at(*p);
+        put_words(&mut records, o + pdb::R_INTERNAL, &[p.internal_id, p.player_id]);
+        let (club, end) = if k == 1 { (team_ref(3), 0xFFFF) } else { (pdb::NO_CLUB, date(2026, 6, 30).pack()) };
+        put_words(&mut records, o + pdb::R_FROM_CLUB, &[pdb::NO_CLUB, club, end, 0, pdb::NO_LOAN]);
+    }
+    let mut data = build_data_with_records(false, &records);
+    // The managed club's registration table: its squad, then its youth player.
+    let table = ml::Layout::PLAIN.upper(ml::REGISTRATION);
+    let registered = (0..SQUAD).map(|j| club_player(MANAGED, j).player_id).chain([unlisted[2].player_id]);
+    for (k, pid) in registered.enumerate() {
+        put_words(&mut data, table + k * ml::REGISTRATION_ROW + ml::REGISTRATION_PLAYER, &[pid]);
+    }
+    (data, unlisted)
+}
+
+#[test]
+fn free_agents_outside_every_squad_can_be_signed_but_youth_players_are_left_out() {
+    let (data, [free, released, youth]) = with_unlisted_players();
+    let mut game = open_with(&TempDir::new("free-agents"), data);
+    let others = game.roster(Source::Others);
+    assert!(others.contains(&free) && others.contains(&released));
+    assert!(!others.contains(&youth));
+    let national = ml::Player { internal_id: 500_000, player_id: 900_000 };
+    assert!(others.contains(&national), "national-team players without a club stay listed");
+    let op = game.transfer(TransferRequest { source: Source::Others, ..agreed(0, free.player_id) }).unwrap();
+    assert!(op.description.contains("deal agreed"), "{}", op.description);
+}
+
+#[test]
+fn without_the_registration_table_only_national_team_players_are_listed() {
+    let (mut data, [free, released, _]) = with_unlisted_players();
+    let table = ml::Layout::PLAIN.upper(ml::REGISTRATION);
+    data[table..table + ml::REGISTRATION_ROWS * ml::REGISTRATION_ROW].fill(0);
+    let game = open_with(&TempDir::new("free-agents-no-table"), data);
+    let others = game.roster(Source::Others);
+    assert!(!others.contains(&free) && !others.contains(&released));
+    assert_eq!(others.len(), 2 * NATIONAL);
+}
+
+#[test]
+fn contracts_run_at_most_five_seasons_after_this_one() {
+    let dir = TempDir::new("contract-cap");
+    let mut game = open(&dir);
+    // 6 August 2025: the season ends in 2026, so 2031 is the latest end.
+    assert_eq!(game.longest_contract_end(), date(2031, 8, 31));
+    let player = club_player(MANAGED, 0);
+    assert!(game.renew_contract(player, 1_000_000, date(2032, 6, 30), None, None).is_err());
+    game.renew_contract(player, 1_000_000, date(2031, 8, 31), None, None).unwrap();
+    let too_long = incoming(5, club_player(5, 7).player_id, 0, 1_000_000, date(2031, 9, 1));
+    assert!(game.transfer(too_long).is_err());
+}
+
 #[test]
 fn cancelling_one_change_keeps_the_later_ones() {
     let (first, second) = (club_player(7, 2), club_player(8, 1));
@@ -602,7 +765,7 @@ fn cancelling_one_change_keeps_the_later_ones() {
     game.transfer(agreed(8, second.player_id)).unwrap();
     let kept = game.operations()[1].to_string();
     // The later deal is done again on top: same bytes as if only it had been agreed.
-    assert!(game.cancel(0).unwrap().starts_with(&format!("ID {}:", first.player_id)));
+    assert!(game.cancel(0).unwrap().starts_with(&format!("ID {}, transfer", first.player_id)));
     assert_eq!(game.operations(), [kept.as_str()]);
     assert!(game.data == only_second.0 && game.records == only_second.1);
 }

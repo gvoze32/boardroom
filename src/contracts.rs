@@ -229,18 +229,18 @@ impl ContractTable {
         let seen: HashSet<Player> = anchors.iter().map(|(_, p)| *p).collect();
         if seen.len() < 10.max(roster.len().div_ceil(2)) {
             return Err(Error::new(format!(
-                "Only {} of {} players have a matching contract; nothing was changed.",
+                "Only {} of {} players have a matching contract. Nothing was changed.",
                 seen.len(),
                 roster.len()
             )));
         }
         if ranked.len() > 1 && distinct(&ranked[1]) as f64 >= seen.len() as f64 * 0.6 {
-            return Err(Error::new("Found two possible contract lists; nothing was changed."));
+            return Err(Error::new("Found two possible contract lists. Nothing was changed."));
         }
         let positions: Vec<usize> = anchors.iter().map(|(o, _)| *o).collect();
         let (lo, hi) = (*positions.iter().min().unwrap(), *positions.iter().max().unwrap());
         if hi - lo > RECORD * 200 {
-            return Err(Error::new("Your players' contracts are spread out in an unexpected way; nothing was changed."));
+            return Err(Error::new("Your players' contracts are spread out in an unexpected way. Nothing was changed."));
         }
         let mut first = lo;
         while is_record(words_before(data, first)) {
@@ -253,7 +253,7 @@ impl ContractTable {
             let t = words(data, first + i * RECORD);
             if is_record(t) {
                 if trailing > 0 {
-                    return Err(Error::new("The contract list has an empty row in the middle; nothing was changed."));
+                    return Err(Error::new("The contract list has an empty row in the middle. Nothing was changed."));
                 }
             } else if is_blank(t) {
                 trailing += 1;
@@ -267,7 +267,7 @@ impl ContractTable {
             }
         }
         if blanks == 0 {
-            return Err(Error::new("No free contract slot: the list is full or wasn't recognised."));
+            return Err(Error::new("No free contract slot. The list is full or wasn't recognised."));
         }
         let mut refs: HashMap<u32, usize> = HashMap::new();
         for (off, _) in anchors {
@@ -327,9 +327,9 @@ impl ContractTable {
             self.find(data, player).into_iter().filter(|c| c.status == STATUS_CONTRACTED && c.club_index() == club).collect();
         match found.len() {
             1 => Ok(found[0]),
-            0 => Err(Error::new(format!("Player ID {} has no contract at your club; cancelled.", player.player_id))),
+            0 => Err(Error::new(format!("Player ID {} has no contract at your club. Cancelled.", player.player_id))),
             n => Err(Error::new(format!(
-                "Player ID {} has more than one contract at your club ({n} rows); cancelled.",
+                "Player ID {} has more than one contract at your club ({n} rows). Cancelled.",
                 player.player_id
             ))),
         }
@@ -423,13 +423,13 @@ impl ContractTable {
         let rows = self.rows(data);
         if rows.iter().any(|c| c.internal_id == player.internal_id && c.player_id == player.player_id) {
             return Err(Error::new(format!(
-                "Player ID {} is already in a negotiation or under contract in the game; finish or cancel that there first.",
+                "Player ID {} is already in a negotiation or under contract in the game. Finish or cancel that there first.",
                 player.player_id
             )));
         }
         let offset = self.first + rows.len() * RECORD;
         if offset >= self.first + self.slots * RECORD || !is_blank(words(data, offset)) {
-            return Err(Error::new("The contract list is full; sell or release a player first."));
+            return Err(Error::new("The contract list is full. Sell or release a player first."));
         }
         let mut w = BLANK;
         w[W_INDEX] = index;

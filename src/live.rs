@@ -270,7 +270,7 @@ pub fn deal_results(slots: &[u32], extra_exe: &[String]) -> Result<Vec<Option<Re
     let game = open_game(extra_exe)?;
     let mem = game.as_ref();
     let HookState::Installed(ctx) = hook_state(mem)? else {
-        return Err(Error::new("The game was restarted; the waiting deals are gone. Load your last save there."));
+        return Err(Error::new("The game was restarted and the waiting deals are gone. Load your last save there."));
     };
     let slot_at = |i: u32| ctx + C_SLOTS + i as u64 * SLOT_SIZE;
     let results: Vec<_> = slots
@@ -320,6 +320,9 @@ fn read_u32(mem: &dyn Memory, addr: u64) -> Option<u32> {
 fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
+
+/// The way around a running game that doesn't match the save.
+const MAIN_MENU_ROUTE: &str = " Or save in the game, exit to its main menu and use Save here instead.";
 
 fn not_in_ml() -> Error {
     Error::new(
@@ -665,7 +668,7 @@ fn install(mem: &dyn Memory) -> Result<u64, Error> {
     let base = mem.base();
     let cave = mem
         .alloc_code(CAVE_SIZE)
-        .ok_or_else(|| Error::new("The game refused memory for the transfer code; nothing was written."))?;
+        .ok_or_else(|| Error::new("The game refused memory for the transfer code. Nothing was written."))?;
     let mut blob = STUB.to_vec();
     blob[STUB_CTX..STUB_CTX + 8].copy_from_slice(&(cave + CTX).to_le_bytes());
     blob[STUB_BACK..STUB_BACK + 8].copy_from_slice(&(base + DAY_END + 16).to_le_bytes());
@@ -683,7 +686,7 @@ fn install(mem: &dyn Memory) -> Result<u64, Error> {
     jump.extend(cave.to_le_bytes());
     jump.extend([0x90, 0x90]);
     if !mem.write(cave, &blob) || !mem.write(cave + CTX, &ctx) || !mem.write_code(base + DAY_END, &jump) {
-        return Err(Error::new("Putting the transfer code into the game failed; nothing was changed in the game."));
+        return Err(Error::new("Putting the transfer code into the game failed. Nothing was changed in the game."));
     }
     Ok(cave + CTX)
 }
@@ -720,7 +723,7 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
     {
         return Err(Error::new(format!(
             "The game is on {today}, but the save opened here is from {saved}. Save in the game, open that save here \
-             again, then try once more."
+             again, then try once more.{MAIN_MENU_ROUTE}"
         )));
     }
 
@@ -730,9 +733,9 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
     let record_of = |pid: u32, label: &str| -> Result<(u64, Vec<u8>), Error> {
         let addr = *records
             .get(&pid)
-            .ok_or_else(|| Error::new(format!("{label}: player not found in the running game; nothing was written.")))?;
+            .ok_or_else(|| Error::new(format!("{label} was not found in the running game. Nothing was written.")))?;
         let rec = read_vec(mem, addr, RECORD as usize)
-            .ok_or_else(|| Error::new(format!("{label}: the game's player record can't be read.")))?;
+            .ok_or_else(|| Error::new(format!("The game's record for {label} can't be read.")))?;
         Ok((addr, rec))
     };
     let mut players = Vec::new();
@@ -740,8 +743,8 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
         let (addr, rec) = record_of(r.player_id, &r.label)?;
         if u32_at(&rec, R_END) != r.old_end.pack() || u32_at(&rec, R_SALARY) != r.old_salary {
             return Err(Error::new(format!(
-                "{}: the game has a different contract than the save opened here (has the game moved on since it \
-                 was saved?). Save in the game, open that save here again, then try once more.",
+                "The game has a different contract for {} than the save opened here (has the game moved on since it \
+                 was saved?). Save in the game, open that save here again, then try once more.{MAIN_MENU_ROUTE}",
                 r.label
             )));
         }
@@ -753,8 +756,8 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
         let (_, rec) = record_of(d.player_id, &d.label)?;
         if u32_at(&rec, R_CLUB) & TEAM_BITS != d.seller.unwrap_or(NO_TEAM) {
             return Err(Error::new(format!(
-                "{}: the game has him at another club than the save opened here (has the game moved on since it \
-                 was saved?). Save in the game, open that save here again, then try once more.",
+                "The game has {} at another club than the save opened here (has the game moved on since it \
+                 was saved?). Save in the game, open that save here again, then try once more.{MAIN_MENU_ROUTE}",
                 d.label
             )));
         }
@@ -773,7 +776,7 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
     };
     if free_slots.len() < plan.deals.len() {
         return Err(Error::new(format!(
-            "{} deals are still waiting for the game's day end; advance a day in the game first.",
+            "{} deals are still waiting for the game's day end. Advance a day in the game first.",
             NSLOTS as usize - free_slots.len()
         )));
     }
@@ -821,11 +824,11 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
             }
         };
         if places.is_empty() {
-            return Err(Error::new(
+            return Err(Error::new(format!(
                 "The save's data wasn't found in the game's memory as it is in the save opened here (has the game \
-                 moved on since it was saved?). Save in the game, open that save here again, then try once more; \
-                 nothing was written.",
-            ));
+                 moved on since it was saved?). Save in the game, open that save here again, then try once more. \
+                 Nothing was written.{MAIN_MENU_ROUTE}"
+            )));
         }
         flat_copies += places.len();
         writes.extend(places.iter().map(|&a| (a, c.new.clone(), c.old.clone())));
@@ -841,7 +844,7 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
                 let terms: Vec<u64> = hits[n].iter().copied().filter(|&a| terms_ok(mem, a, key, r)).collect();
                 let [terms] = terms[..] else {
                     return Err(Error::new(format!(
-                        "{}: the contract wasn't found in the game's memory ({} matches); nothing was written.",
+                        "The contract of {} wasn't found in the game's memory ({} matches). Nothing was written.",
                         r.label,
                         terms.len()
                     )));
@@ -864,7 +867,7 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
                 let main = station.as_ref().unwrap().iter().find(|c| c.terms == terms && c.state == STATE_CONTRACTED);
                 let Some(main) = main else {
                     return Err(Error::new(format!(
-                        "{}: the game's current contract wasn't found next to its renewal request; nothing was written.",
+                        "The game's current contract of {} wasn't found next to its renewal request. Nothing was written.",
                         r.label
                     )));
                 };
@@ -878,7 +881,7 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
             }
             None if r.request_open => {
                 return Err(Error::new(format!(
-                    "{}: the save has a renewal request open, but the running game {} it; nothing was written.",
+                    "The save has a renewal request open for {}, but the running game {} it. Nothing was written.",
                     r.label,
                     if station.is_some() { "no longer has" } else { "doesn't show" }
                 )));
@@ -920,7 +923,7 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
     // Last check right before writing: the game may have run on meanwhile.
     if writes.iter().any(|(addr, _, old)| read_vec(mem, *addr, old.len()).as_deref() != Some(&old[..])) {
         return Err(Error::new(
-            "The game changed while the changes were being placed (did a day pass?). Nothing was written; try again.",
+            "The game changed while the changes were being placed (did a day pass?). Nothing was written. Try again.",
         ));
     }
     // The day-end hook changes nothing by itself: put it in first.
@@ -932,7 +935,7 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
     for (done, (addr, new, _)) in writes.iter().enumerate() {
         if !mem.write(*addr, new) || read_vec(mem, *addr, new.len()).as_deref() != Some(&new[..]) {
             return Err(Error::new(format!(
-                "Writing into the game failed after {done} of {} changes. Don't save in the game: load your last \
+                "Writing into the game failed after {done} of {} changes. Don't save in the game. Load your last \
                  save there.",
                 writes.len()
             )));
@@ -946,7 +949,7 @@ pub fn apply(plan: &Plan, mem: &dyn Memory) -> Result<Report, Error> {
             let slot = slot_bytes(d, key);
             if !mem.write(at + 4, &slot[4..]) || !mem.write(at, &word(SLOT_ARMED)) {
                 return Err(Error::new(format!(
-                    "{}: handing the deal to the game failed. Don't save in the game: load your last save there.",
+                    "Handing the deal for {} to the game failed. Don't save in the game. Load your last save there.",
                     d.label
                 )));
             }
@@ -982,10 +985,13 @@ fn open_game(extra_exe: &[String]) -> Result<Box<dyn Memory>, Error> {
             None => denied = true,
         }
     }
-    Err(Error::new(if denied {
-        "Couldn't open the game for writing. If the game runs as administrator, start Boardroom as administrator too."
-    } else {
+    Err(Error::new(if !denied {
         "The running game isn't a version this app can write into."
+    } else if windows::elevated() {
+        "Windows refused access to the game although Boardroom runs as administrator. This is usually an antivirus. \
+         Add Boardroom to its exceptions, then try again."
+    } else {
+        "Couldn't open the game for writing. If the game runs as administrator, start Boardroom as administrator too."
     }))
 }
 
@@ -1007,6 +1013,12 @@ mod windows {
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
     };
+    use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
+
+    /// Boardroom runs as administrator.
+    pub fn elevated() -> bool {
+        unsafe { IsUserAnAdmin() != 0 }
+    }
 
     use super::Memory;
 

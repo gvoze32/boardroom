@@ -204,7 +204,7 @@ pub fn unpack(blob: &[u8], verify: bool) -> Result<SaveFile, Error> {
             (total == blob.len() as u64).then(|| (master_key, enc, rolling, fh, sizes.map(|s| s as usize)))
         })
         .ok_or_else(|| {
-            Error::new("The file size doesn't add up; it isn't a PES 2021/FL save or the file is damaged.")
+            Error::new("The file size doesn't add up. It isn't a PES 2021/FL save or the file is damaged.")
         })?;
     let mut pos = ENC_HEADER_SIZE + FILE_HEADER_SIZE;
     let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(4);

@@ -17,7 +17,7 @@
 //!
 //! | Offset | Content |
 //! |---|---|
-//! | +32 | u16 internal id |
+//! | +32 | u32 internal id, as in the club rosters (record index in its low 16 bits) |
 //! | +36 | u32 player id |
 //! | +52 | 4 × (u16 competition, u16 flags): competitions he is registered for, `(0xFFFF, 0)` = free |
 //! | +116 | u32 annual salary (× €100), equal to his contract row |
@@ -204,7 +204,7 @@ impl PlayerDb {
             }
             let mut z = ZlibEncoder::new(Vec::new(), Compression::best());
             let stream = z.write_all(&records[range]).and_then(|_| z.finish());
-            streams.push(stream.map_err(|e| Error::new(format!("Couldn't compress the player records: {e}")))?);
+            streams.push(stream.map_err(|e| Error::new(format!("Couldn't compress the player records ({e}).")))?);
         }
         let mut body = Vec::new();
         body.extend(MAGIC);
@@ -239,7 +239,7 @@ impl PlayerDb {
 }
 
 fn missing(p: &Player) -> Error {
-    Error::new(format!("Player ID {}'s record in the save couldn't be found; cancelled.", p.player_id))
+    Error::new(format!("Player ID {}'s record in the save couldn't be found. Cancelled.", p.player_id))
 }
 
 fn on_loan(r: &[u8]) -> bool {
@@ -256,7 +256,7 @@ fn clear_competitions(r: &mut [u8]) {
 /// his loan belongs to the game's own lists.
 pub fn moved(record: &[u8], p: &Player, m: &Move) -> Result<Vec<u8>, Error> {
     if on_loan(record) {
-        return Err(Error::new(format!("Player ID {} is on loan; the game ends the loan, not the editor.", p.player_id)));
+        return Err(Error::new(format!("Player ID {} is on loan. The game ends the loan, not the editor.", p.player_id)));
     }
     let mut r = record.to_vec();
     put32(&mut r, R_FROM_CLUB, m.from.unwrap_or(NO_CLUB));
@@ -275,7 +275,7 @@ pub fn moved(record: &[u8], p: &Player, m: &Move) -> Result<Vec<u8>, Error> {
 /// last salary and contract dates stay.
 pub fn released(record: &[u8], p: &Player) -> Result<Vec<u8>, Error> {
     if on_loan(record) {
-        return Err(Error::new(format!("Player ID {} is on loan; the game ends the loan, not the editor.", p.player_id)));
+        return Err(Error::new(format!("Player ID {} is on loan. The game ends the loan, not the editor.", p.player_id)));
     }
     let mut r = record.to_vec();
     put32(&mut r, R_FROM_CLUB, NO_CLUB);

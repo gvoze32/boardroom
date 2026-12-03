@@ -338,7 +338,7 @@ impl DealTables {
                 .map(|(i, _)| *i)
         });
         row.map(|i| self.news + i * NEWS_ROW)
-            .ok_or_else(|| Error::new("The game's news list is full; advance a few days in the game and try again."))
+            .ok_or_else(|| Error::new("The game's news list is full. Advance a few days in the game and try again."))
     }
 
     fn offer_rows(&self, data: &[u8]) -> Vec<[u32; 15]> {
@@ -354,7 +354,7 @@ impl DealTables {
         let offers = self.offer_rows(data);
         if offers.iter().any(|w| w[8] == p.internal_id && w[9] == p.player_id) {
             return Err(Error::new(format!(
-                "Player ID {} already has an offer in the game; finish or cancel that negotiation there first.",
+                "Player ID {} already has an offer in the game. Finish or cancel that negotiation there first.",
                 p.player_id
             )));
         }

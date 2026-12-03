@@ -1,15 +1,18 @@
-//! Flat green look for both system themes (same palette as FL Daily Edit),
+//! Flat green look in a light and a dark theme (same palette as FL Daily Edit),
 //! plus the few widgets the screens share. Icons are drawn with the painter so
 //! they never depend on font coverage.
 
 use eframe::egui::{
-    self, Button, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, Theme, Ui,
-    Vec2, vec2,
+    self, Atom, Button, Color32, CornerRadius, FontFamily, FontId, Frame, IdSalt, Margin, Pos2, Rect, Response, RichText, Sense,
+    Shape, Stroke, Theme, Ui, Vec2, vec2,
 };
 
 const ACCENT_LIGHT: Color32 = Color32::from_rgb(0x12, 0x7A, 0x5C);
 const ACCENT_DARK: Color32 = Color32::from_rgb(0x2E, 0xB8, 0x7E);
 const RADIUS: u8 = 8;
+/// Table row and header heights, sized for the body text.
+pub const ROW_HEIGHT: f32 = 26.0;
+pub const HEADER_HEIGHT: f32 = 28.0;
 
 /// Tone of a message or status line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,11 @@ pub fn apply(ctx: &egui::Context) {
             v.selection.bg_fill = if dark { accent.gamma_multiply(0.45) } else { rgb(0xD4, 0xEC, 0xE2) };
             v.selection.stroke = Stroke::new(1.0, if dark { Color32::WHITE } else { accent });
             v.hyperlink_color = accent;
+            // egui's default text is a mid grey in both themes. Labels and values
+            // read better near-black on white and near-white on black.
+            let text = if dark { rgb(226, 229, 233) } else { rgb(28, 32, 36) };
+            v.widgets.noninteractive.fg_stroke.color = text;
+            v.widgets.inactive.fg_stroke.color = text;
             let radius = CornerRadius::same(RADIUS - 2);
             for widget in [
                 &mut v.widgets.noninteractive,
@@ -57,15 +65,17 @@ pub fn apply(ctx: &egui::Context) {
             v.menu_corner_radius = radius;
 
             style.spacing.item_spacing = vec2(10.0, 8.0);
-            style.spacing.button_padding = vec2(12.0, 5.0);
-            style.spacing.interact_size.y = 28.0;
+            style.spacing.button_padding = vec2(12.0, 6.0);
+            style.spacing.interact_size.y = 30.0;
+            style.spacing.icon_width = 18.0;
+            style.spacing.icon_width_inner = 11.0;
             style.spacing.scroll.bar_width = 8.0;
             for (text_style, size) in [
-                (egui::TextStyle::Heading, 22.0),
-                (egui::TextStyle::Body, 14.0),
-                (egui::TextStyle::Button, 14.0),
-                (egui::TextStyle::Monospace, 13.0),
-                (egui::TextStyle::Small, 12.0),
+                (egui::TextStyle::Heading, 24.0),
+                (egui::TextStyle::Body, 15.5),
+                (egui::TextStyle::Button, 15.5),
+                (egui::TextStyle::Monospace, 14.0),
+                (egui::TextStyle::Small, 13.5),
             ] {
                 let family = if text_style == egui::TextStyle::Monospace { FontFamily::Monospace } else { FontFamily::Proportional };
                 style.text_styles.insert(text_style, FontId::new(size, family));
@@ -130,8 +140,9 @@ pub fn tone_color(ui: &Ui, tone: Tone) -> Color32 {
         (Tone::Warn, true) => rgb(0xF2, 0xB1, 0x3B),
         (Tone::Info, false) => rgb(0x1F, 0x5F, 0xBF),
         (Tone::Info, true) => rgb(0x6C, 0xA8, 0xFF),
-        (Tone::Muted, false) => rgb(0x6B, 0x72, 0x7B),
-        (Tone::Muted, true) => rgb(0x9A, 0xA1, 0xAA),
+        // Secondary text stays readable: dark grey on white, light grey on black.
+        (Tone::Muted, false) => rgb(0x52, 0x59, 0x62),
+        (Tone::Muted, true) => rgb(0xB0, 0xB6, 0xBE),
     }
 }
 
@@ -183,9 +194,9 @@ pub fn chip(ui: &mut Ui, tone: Tone, text: impl Into<String>) {
 /// Section title with a short accent bar in front.
 pub fn section_title(ui: &mut Ui, title: &str) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(4.0, 18.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(4.0, 20.0), Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(2), accent(ui));
-        ui.label(RichText::new(title).strong().size(15.5));
+        ui.label(RichText::new(title).strong().size(17.0));
     });
 }
 
@@ -233,6 +244,161 @@ pub fn primary_button(ui: &Ui, text: &str) -> Button<'static> {
         .fill(accent(ui))
         .min_size(vec2(130.0, 34.0))
         .corner_radius(CornerRadius::same(RADIUS))
+}
+
+/// Line drawings for the tabs and the Save button, in the button's text colour.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub enum Glyph {
+    /// Two arrows, one each way.
+    Transfer,
+    /// A person.
+    Squad,
+    /// A banknote.
+    Budget,
+    /// A trophy.
+    League,
+    /// A floppy disk.
+    Save,
+    /// A sun: switch to the light theme.
+    Sun,
+    /// A crescent moon: switch to the dark theme.
+    Moon,
+    /// A circular arrow: check for updates.
+    Update,
+}
+
+const GLYPH_SIZE: f32 = 18.0;
+
+/// The same button with `glyph` drawn in front of its text.
+fn with_glyph(ui: &mut Ui, glyph: Glyph, make: impl FnOnce(Atom<'static>) -> Button<'static>, color: impl FnOnce(&Ui, &Response) -> Color32) -> Response {
+    let id = IdSalt::new(glyph);
+    let shown = make(Atom::custom(id, Vec2::splat(GLYPH_SIZE))).atom_ui(ui);
+    if let Some(rect) = shown.rect(id) {
+        paint_glyph(ui, rect, glyph, color(ui, &shown.response));
+    }
+    shown.response
+}
+
+/// Tab button: a glyph and a title, highlighted when selected.
+pub fn tab_button(ui: &mut Ui, selected: bool, glyph: Glyph, title: &str) -> Response {
+    let text = RichText::new(title.to_owned()).strong().size(16.5);
+    with_glyph(
+        ui,
+        glyph,
+        |icon| Button::selectable(selected, (icon, text)).min_size(vec2(150.0, 34.0)),
+        |ui, response| ui.style().interact_selectable(response, selected).text_color(),
+    )
+}
+
+/// `primary_button` with a glyph in front; disabled with the surrounding UI.
+pub fn primary_glyph_button(ui: &mut Ui, glyph: Glyph, text: &str) -> Response {
+    let (fill, text) = (accent(ui), RichText::new(text.to_owned()).strong().color(Color32::WHITE));
+    with_glyph(
+        ui,
+        glyph,
+        |icon| Button::new((icon, text)).fill(fill).min_size(vec2(130.0, 34.0)).corner_radius(CornerRadius::same(RADIUS)),
+        |_, _| Color32::WHITE,
+    )
+}
+
+/// A small button showing only `glyph`, in the plain button's text colour.
+pub fn glyph_icon_button(ui: &mut Ui, glyph: Glyph) -> Response {
+    with_glyph(ui, glyph, |icon| Button::new(icon).min_size(vec2(32.0, 28.0)), |ui, response| ui.style().interact(response).text_color())
+}
+
+fn paint_glyph(ui: &Ui, rect: Rect, glyph: Glyph, color: Color32) {
+    let painter = ui.painter();
+    let (c, r) = (rect.center(), rect.width().min(rect.height()) / 2.0);
+    let stroke = Stroke::new(1.8, color);
+    let at = |dx: f32, dy: f32| Pos2::new(c.x + dx * r, c.y + dy * r);
+    let line = |points: &[(f32, f32)]| Shape::line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke);
+    let closed = |points: &[(f32, f32)]| Shape::closed_line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke);
+    match glyph {
+        Glyph::Transfer => {
+            painter.add(line(&[(-0.85, -0.4), (0.85, -0.4)]));
+            painter.add(line(&[(0.45, -0.8), (0.85, -0.4), (0.45, 0.0)]));
+            painter.add(line(&[(0.85, 0.4), (-0.85, 0.4)]));
+            painter.add(line(&[(-0.45, 0.0), (-0.85, 0.4), (-0.45, 0.8)]));
+        }
+        Glyph::Squad => {
+            painter.circle_stroke(at(0.0, -0.45), r * 0.36, stroke);
+            // Shoulders: the upper half of an ellipse.
+            let shoulders = (0..=12)
+                .map(|i| {
+                    let t = std::f32::consts::PI * i as f32 / 12.0;
+                    at(-0.8 * t.cos(), 0.9 - 0.75 * t.sin())
+                })
+                .collect();
+            painter.add(Shape::line(shoulders, stroke));
+        }
+        Glyph::Budget => {
+            painter.add(closed(&[(-0.9, -0.55), (0.9, -0.55), (0.9, 0.55), (-0.9, 0.55)]));
+            painter.circle_stroke(c, r * 0.28, stroke);
+        }
+        Glyph::League => {
+            painter.add(closed(&[(-0.6, -0.85), (0.6, -0.85), (0.5, -0.15), (0.0, 0.2), (-0.5, -0.15)]));
+            painter.add(line(&[(-0.6, -0.65), (-0.9, -0.65), (-0.9, -0.4), (-0.55, -0.2)]));
+            painter.add(line(&[(0.6, -0.65), (0.9, -0.65), (0.9, -0.4), (0.55, -0.2)]));
+            painter.add(line(&[(0.0, 0.2), (0.0, 0.6)]));
+            painter.add(line(&[(-0.45, 0.8), (0.45, 0.8)]));
+        }
+        Glyph::Save => {
+            painter.add(closed(&[(-0.85, -0.85), (0.5, -0.85), (0.85, -0.5), (0.85, 0.85), (-0.85, 0.85)]));
+            painter.add(closed(&[(-0.45, -0.85), (0.3, -0.85), (0.3, -0.35), (-0.45, -0.35)]));
+            painter.add(closed(&[(-0.5, 0.15), (0.5, 0.15), (0.5, 0.85), (-0.5, 0.85)]));
+        }
+        Glyph::Sun => {
+            painter.circle_stroke(c, r * 0.32, stroke);
+            for k in 0..8 {
+                let (s, co) = (k as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                painter.add(line(&[(0.58 * co, 0.58 * s), (0.9 * co, 0.9 * s)]));
+            }
+        }
+        Glyph::Update => {
+            // Three quarters of a circle, the arrowhead at its end pointing on clockwise.
+            let (r0, from, to) = (0.8f32, -0.3f32, 4.3f32);
+            let arc: Vec<(f32, f32)> = (0..=24)
+                .map(|i| {
+                    let (s, co) = (from + (to - from) * i as f32 / 24.0).sin_cos();
+                    (r0 * co, r0 * s)
+                })
+                .collect();
+            painter.add(line(&arc));
+            let (s, co) = to.sin_cos();
+            let tip = (r0 * co, r0 * s);
+            // Along the circle at the end (direction of travel) and outward from it.
+            let (along, out) = ((-s, co), (co, s));
+            let head = |a: f32, o: f32| (tip.0 - along.0 * a + out.0 * o, tip.1 - along.1 * a + out.1 * o);
+            painter.add(line(&[head(0.45, 0.34), tip, head(0.45, -0.34)]));
+        }
+        Glyph::Moon => {
+            // The part of a circle outside a second, offset one, outlined.
+            let (outer, inner) = (((0.0, 0.0), 0.8), ((0.38, -0.3), 0.62));
+            let outside = |(x, y): (f32, f32), ((cx, cy), cr): ((f32, f32), f32)| (x - cx).hypot(y - cy) > cr;
+            let arc = |((cx, cy), cr): ((f32, f32), f32), keep: &dyn Fn((f32, f32)) -> bool| -> Vec<(f32, f32)> {
+                let n = 72;
+                let p: Vec<((f32, f32), bool)> = (0..n)
+                    .map(|i| {
+                        let (s, co) = (std::f32::consts::TAU * i as f32 / n as f32).sin_cos();
+                        let q = (cx + cr * co, cy + cr * s);
+                        (q, keep(q))
+                    })
+                    .collect();
+                let start = (0..n).find(|&i| p[i].1 && !p[(i + n - 1) % n].1).unwrap_or(0);
+                (0..n).map(|k| p[(start + k) % n]).take_while(|q| q.1).map(|q| q.0).collect()
+            };
+            let mut rim = arc(outer, &|q| outside(q, inner));
+            let mut cut = arc(inner, &|q| !outside(q, outer));
+            let gap = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+            if let (Some(&end), Some(&first), Some(&last)) = (rim.last(), cut.first(), cut.last())
+                && gap(end, last) < gap(end, first)
+            {
+                cut.reverse();
+            }
+            rim.append(&mut cut);
+            painter.add(closed(&rim));
+        }
+    }
 }
 
 /// Red used for removing something.

@@ -24,6 +24,12 @@
 //!   +0x28C. The user's manager is the coach of the club "My Team" refers to;
 //!   the game keeps the same id and name in two more places (a second coach
 //!   record and a copy in the career state), and a rename writes all of them.
+//!   The coach record is also the club's Game Plan: at +0x220 the squad
+//!   order, one squad index per place (starting XI first, then the bench,
+//!   0xFF after the last), and at +0x248 the captain and set-piece takers
+//!   (squad indices, 0xFF = none). The game shows a player missing from the
+//!   order as "---" in the Squad List. The record moves with the coach, so a
+//!   club's is the one its handle names (measured by The Gaffer, pc513v).
 //! * "My Team" list of the managed club at 0xB7F8BC: 16-byte rows
 //!   `(internal id, player id, 0, flag)`, flag 0xC0 in the squad, 0xC1 just
 //!   arrived, 0xC2 on loan, 0xC7 free; club reference at 0xB7F804.
@@ -79,6 +85,15 @@ pub const COACH_NAME: usize = 8;
 pub const MANAGER_NAME_SIZE: usize = 46;
 /// Club record: handle (u32 coach index, u32 coach id) of the club's manager.
 pub const TEAM_COACH: usize = 0x28C;
+/// Coach record: the club's squad order, 40 places.
+const PLAN_ORDER: usize = 0x220;
+/// Coach record: captain and set-piece takers, squad indices of XI players.
+const PLAN_TAKERS: usize = 0x248;
+const PLAN_TAKER_COUNT: usize = 10;
+/// Places of the starting XI at the front of the squad order.
+const STARTING_XI: usize = 11;
+/// Unused place in the squad order or taker list.
+const PLAN_NONE: u8 = 0xFF;
 /// Lowest transfer budget a save is believed to hold (−500 million EUR).
 const MIN_TRANSFER_UNITS: i32 = -5_000_000;
 /// Club record: `0xFFFF_FFF5` here marks the club the user manages.
@@ -91,6 +106,14 @@ pub const MY_TEAM: usize = 0xB7_F8BC;
 pub const MY_TEAM_ROW: usize = 16;
 const MY_TEAM_ROWS: usize = 64;
 const MY_TEAM_FREE: u32 = 0xC7;
+/// The managed club's registration table (after the side array): 368-byte
+/// rows with the player id at +4, for its squad, loaned-out and youth players.
+pub const REGISTRATION: usize = 0xC5_098C;
+pub const REGISTRATION_ROW: usize = 368;
+pub const REGISTRATION_ROWS: usize = 160;
+pub const REGISTRATION_PLAYER: usize = 4;
+/// The Old Boys and World Selection follow the national teams.
+const SPECIAL_TEAMS: usize = 2;
 pub const MONEY_UNIT: i64 = 100;
 /// Bytes at the end of the data block searched for a player's renewal state row.
 const RENEWAL_STATE_WINDOW: usize = 0x10000;
@@ -208,6 +231,7 @@ enum Redo {
     Finances { transfer_eur: i64, salary_eur: i64 },
     Manager(String),
     LeagueWin { index: usize, our_goals: u8, their_goals: u8 },
+    RepairOrders,
 }
 
 #[derive(Clone, Debug)]
@@ -362,6 +386,9 @@ pub struct MasterLeague {
     /// The first `live_written` changes in `history` are already in the
     /// running game (`live`); they can't be undone or cancelled here.
     live_written: usize,
+    /// Player ids known to be goalkeepers (from the game folder). A starter
+    /// who leaves his club is replaced by a bench player of the same kind.
+    pub goalkeepers: HashSet<u32>,
 }
 
 impl MasterLeague {
@@ -376,7 +403,7 @@ impl MasterLeague {
         if save.file_type() != "ML" {
             let t = save.file_type();
             return Err(Error::new(format!(
-                "This isn't a Master League save (file type: {}).",
+                "This isn't a Master League save (file type {}).",
                 if t.is_empty() { "?" } else { &t }
             )));
         }
@@ -403,6 +430,7 @@ impl MasterLeague {
             records: Vec::new(),
             players_error: None,
             live_written: 0,
+            goalkeepers: HashSet::new(),
         };
         game.teams = game.discover_clubs()?;
         game.national = game.discover_national_teams()?;
@@ -508,7 +536,7 @@ impl MasterLeague {
             }
         }
         if count < 400 {
-            return Err(Error::new("Couldn't tell clubs and national teams apart; this save was not changed."));
+            return Err(Error::new("Couldn't tell clubs and national teams apart. This save was not changed."));
         }
         let teams = (0..count).map(|i| self.team(i)).collect::<Result<Vec<_>, _>>()?;
         if teams.iter().any(|t| t.name.is_empty()) {
@@ -638,7 +666,7 @@ impl MasterLeague {
         let n = (u16_at(&self.data, base + COUNT_OFFSET) & COUNT_MASK) as usize;
         let name = self.team(index)?.name;
         if n > MAX_ROSTER {
-            return Err(Error::new(format!("{name} has an invalid number of players: {n}.")));
+            return Err(Error::new(format!("{name} has an invalid number of players ({n}).")));
         }
         let slots: Vec<Player> = (0..MAX_ROSTER)
             .map(|j| {
@@ -669,7 +697,8 @@ impl MasterLeague {
         }
     }
 
-    /// National-team players without a club. Some may be free agents.
+    /// Players without a club: national-team players who are in no club's
+    /// squad, then free agents who are in no squad at all (see `record_free_agents`).
     pub fn other_candidates(&self) -> Vec<Player> {
         let in_clubs: HashSet<u32> =
             (0..self.teams.len()).flat_map(|i| self.club_roster(i)).map(|p| p.player_id).collect();
@@ -691,7 +720,55 @@ impl MasterLeague {
                 }
             }
         }
-        found.into_iter().filter(|(pid, _)| !ambiguous.contains(pid)).map(|(_, p)| p).collect()
+        let national: Vec<Player> = found.into_iter().filter(|(pid, _)| !ambiguous.contains(pid)).map(|(_, p)| p).collect();
+        let listed: HashSet<u32> = in_clubs.iter().chain(ambiguous.iter()).copied().chain(national.iter().map(|p| p.player_id)).collect();
+        let mut out = national;
+        out.extend(self.record_free_agents(&listed));
+        out
+    }
+
+    /// Free agents that are in no squad (not even a national team's): their
+    /// record has no club, or the game released them (it keeps the old club
+    /// but no contract and no loan). Youth players of the managed club have
+    /// no club in their record either; they are in its registration table and
+    /// left out, so without that table (or a managed club) there are none.
+    /// Players of The Old Boys and World Selection, `listed` players and
+    /// players with two records are left out too.
+    fn record_free_agents(&self, listed: &HashSet<u32>) -> Vec<Player> {
+        let Some(registered) = self.registered_players() else { return Vec::new() };
+        let special = (self.national.end..(self.national.end + SPECIAL_TEAMS).min(self.table_len())).flat_map(|i| {
+            let base = Self::base(i);
+            let n = ((u16_at(&self.data, base + COUNT_OFFSET) & COUNT_MASK) as usize).min(MAX_ROSTER);
+            (0..n).map(move |j| base + ROSTER_OFFSET + 8 * j + 4)
+        });
+        let special: HashSet<u32> = special.map(|o| u32_at(&self.data, o)).collect();
+        let mut free: BTreeMap<u32, Option<Player>> = BTreeMap::new();
+        for r in self.records.chunks_exact(playerdb::RECORD) {
+            let p = Player { internal_id: u32_at(r, playerdb::R_INTERNAL), player_id: u32_at(r, playerdb::R_PLAYER) };
+            if p.player_id == 0 || p.player_id >= 0x8000_0000 || listed.contains(&p.player_id) {
+                continue;
+            }
+            let none = |v: u32| v == 0xFFFF || v == 0xFFFF_FFFF;
+            let no_club = u32_at(r, playerdb::R_SEASON_CLUB) == playerdb::NO_CLUB;
+            let released = none(u32_at(r, playerdb::R_CONTRACT_END)) && none(u32_at(r, playerdb::R_LOAN_END));
+            let candidate = (no_club || released) && !registered.contains(&p.player_id) && !special.contains(&p.player_id);
+            // A second record of the same player makes him ambiguous, free or not.
+            free.entry(p.player_id).and_modify(|e| *e = None).or_insert(candidate.then_some(p));
+        }
+        free.into_values().flatten().collect()
+    }
+
+    /// Player ids in the managed club's registration table: its squad,
+    /// players it loaned out and its youth players. `None` when the table
+    /// doesn't list (nearly) the whole squad.
+    fn registered_players(&self) -> Option<HashSet<u32>> {
+        let (layout, club) = (self.layout?, self.managed_team?);
+        let start = layout.upper(REGISTRATION);
+        let end = start.checked_add(REGISTRATION_ROWS * REGISTRATION_ROW).filter(|&e| e <= self.data.len())?;
+        let ids: HashSet<u32> = (start..end).step_by(REGISTRATION_ROW).map(|o| u32_at(&self.data, o + REGISTRATION_PLAYER)).collect();
+        let squad = self.club_roster(club);
+        let listed = squad.iter().filter(|p| ids.contains(&p.player_id)).count();
+        (listed * 4 >= squad.len() * 3).then_some(ids)
     }
 
     pub fn club_of(&self, player_id: u32) -> Vec<usize> {
@@ -701,7 +778,7 @@ impl MasterLeague {
     pub fn source_name(&self, source: Source) -> String {
         match source {
             Source::Club(i) => self.teams[i].name.clone(),
-            Source::Others => "Others (national team)".into(),
+            Source::Others => "No club".into(),
         }
     }
 
@@ -799,7 +876,7 @@ impl MasterLeague {
             if let Err(e) = self.replay(&op.redo) {
                 (self.data, self.records, self.history) = before;
                 return Err(Error::new(format!(
-                    "\"{}\" can't be cancelled on its own: the later change \"{}\" depends on it ({e}). Cancel that one first.",
+                    "\"{}\" can't be cancelled on its own. The later change \"{}\" depends on it ({e}). Cancel that one first.",
                     target.description, op.description
                 )));
             }
@@ -840,6 +917,12 @@ impl MasterLeague {
                 self.set_manager_name(&name).map(|_| ())
             }
             Redo::LeagueWin { index, our_goals, their_goals } => self.set_league_win(index, our_goals, their_goals).map(|_| ()),
+            Redo::RepairOrders => {
+                if self.squad_order_issues().is_empty() {
+                    return Ok(());
+                }
+                self.repair_squad_orders().map(|_| ())
+            }
         }
     }
 
@@ -865,8 +948,8 @@ impl MasterLeague {
         let supported = |r: &Redo| matches!(r, Redo::Finances { .. } | Redo::Manager(_) | Redo::Renew { .. }) || is_deal(r);
         if let Some(op) = pending.iter().find(|op| !supported(&op.redo)) {
             return Err(Error::new(format!(
-                "\"{}\" can't go into the running game: releases and league results can't. Cancel it, or save it \
-                 the usual way (game on the main menu).",
+                "\"{}\" can't go into the running game. Releases, league results and squad list repairs only go into \
+                 the save. Cancel it, or save it the usual way (game on the main menu).",
                 op.description
             )));
         }
@@ -896,7 +979,7 @@ impl MasterLeague {
                     for (offset, old) in &op.patches {
                         if offset + old.len() > flat_end {
                             return Err(Error::new(format!(
-                                "\"{}\" changes a part of the save the running game doesn't keep as it is; save it \
+                                "\"{}\" changes a part of the save the running game doesn't keep as it is. Save it \
                                  the usual way (game on the main menu).",
                                 op.description
                             )));
@@ -927,7 +1010,7 @@ impl MasterLeague {
             let rows = table.find(&before, &player);
             let old = rows.iter().find(|c| c.status == crate::contracts::STATUS_CONTRACTED && c.club_index() == club);
             let (Some(old), Some(new)) = (old, self.contract_of(&player)) else {
-                return Err(Error::new(format!("{label}: the contract can't be read; nothing was written.")));
+                return Err(Error::new(format!("{label}'s contract can't be read. Nothing was written.")));
             };
             if (old.salary_units, old.end, old.release_units) != (new.salary_units, new.end, new.release_units) {
                 plan.renewals.push(live::Renewal {
@@ -945,7 +1028,7 @@ impl MasterLeague {
             }
         }
         if plan.flat.is_empty() && plan.renewals.is_empty() && plan.deals.is_empty() {
-            return Err(Error::new("The new changes give the same values the game already has; nothing to write."));
+            return Err(Error::new("The new changes give the same values the game already has, so there is nothing to write."));
         }
         Ok((plan, self.history.len()))
     }
@@ -976,12 +1059,12 @@ impl MasterLeague {
                 release_units(req.release_clause_eur.unwrap_or(0))?,
             ),
             _ => {
-                let club = seller.ok_or_else(|| Error::new(format!("{label}: a player without a club can only join your club.")))?;
+                let club = seller.ok_or_else(|| Error::new(format!("{label} is a player without a club and can only join your club.")))?;
                 let now = table
                     .rows(before)
                     .into_iter()
                     .find(|c| c.player_id == req.player_id && c.status == crate::contracts::STATUS_CONTRACTED && c.club_index() == club as usize)
-                    .ok_or_else(|| Error::new(format!("{label}: his contract wasn't found in the save; nothing was written.")))?;
+                    .ok_or_else(|| Error::new(format!("{label}'s contract wasn't found in the save. Nothing was written.")))?;
                 (now.salary_units, now.end, now.release_units)
             }
         };
@@ -1096,6 +1179,7 @@ impl MasterLeague {
         let mut numbers = self.shirt_numbers(index);
         numbers.truncate(squad.len());
         let k = squad.iter().position(|p| p == player).ok_or_else(|| Error::new("Player not found at his club."))?;
+        self.plan_after_removal(index, k, &squad);
         squad.remove(k);
         let number = numbers.remove(k);
         self.write_squad(index, &squad, &numbers)?;
@@ -1115,8 +1199,150 @@ impl MasterLeague {
             .ok_or_else(|| Error::new(format!("{} has no free shirt number.", self.teams[index].name)))?;
         squad.push(player);
         numbers.push(number);
+        self.plan_after_addition(index, squad.len() - 1);
         self.write_squad(index, &squad, &numbers)?;
         Ok(number)
+    }
+
+    /// Offset of the club's Game Plan: the coach record its handle (index, id) names.
+    fn plan_record(&self, index: usize) -> Option<usize> {
+        let layout = self.layout?;
+        let handle = &self.data[Self::base(index) + TEAM_COACH..][..8];
+        let record = (u32_at(handle, 0) as usize).checked_mul(COACH_RECORD)?.checked_add(layout.coaches())?;
+        (record + COACH_RECORD <= self.data.len() && self.data[record..record + 8] == *handle).then_some(record)
+    }
+
+    /// The listed part of a club's squad order: each of the squad indices
+    /// 0..listed once, then only unused places. `None` in any other form
+    /// (the order is then left as it is).
+    fn plan_order(&self, record: usize, squad: usize) -> Option<Vec<u8>> {
+        let places = &self.data[record + PLAN_ORDER..][..MAX_ROSTER];
+        let listed = places.iter().position(|&x| x == PLAN_NONE).unwrap_or(MAX_ROSTER);
+        let mut sorted = places[..listed].to_vec();
+        sorted.sort_unstable();
+        let indices = sorted.into_iter().eq(0..listed as u8);
+        (indices && places[listed..].iter().all(|&x| x == PLAN_NONE) && (listed == squad || (STARTING_XI..squad).contains(&listed)))
+            .then(|| places[..listed].to_vec())
+    }
+
+    /// The player at squad index `k` leaves the club (`squad` is the squad
+    /// before): he leaves the squad order, the players after him move up, and
+    /// a starter's place goes to the first bench player of the same kind
+    /// (goalkeeper or not), who also takes over his set pieces.
+    fn plan_after_removal(&mut self, index: usize, k: usize, squad: &[Player]) {
+        let Some(record) = self.plan_record(index) else { return };
+        let Some(mut order) = self.plan_order(record, squad.len()) else { return };
+        let k = k as u8;
+        let keeper = |i: u8| self.goalkeepers.contains(&squad[i as usize].player_id);
+        let mut stand_in = None;
+        if let Some(j) = order.iter().position(|&x| x == k) {
+            let bench = (STARTING_XI..order.len()).filter(|&m| m > j);
+            let pick = bench.clone().find(|&m| keeper(order[m]) == keeper(k)).or_else(|| bench.clone().next());
+            match pick.filter(|_| j < STARTING_XI) {
+                Some(m) => {
+                    order[j] = order.remove(m);
+                    stand_in = Some(order[j]);
+                }
+                None => {
+                    order.remove(j);
+                }
+            }
+        }
+        let shift = |x: u8| if x > k { x - 1 } else { x };
+        let fallback = stand_in.or_else(|| order.get(1).copied());
+        let mut places: Vec<u8> = order.iter().map(|&x| shift(x)).collect();
+        places.resize(MAX_ROSTER, PLAN_NONE);
+        let takers: Vec<u8> = self.data[record + PLAN_TAKERS..][..PLAN_TAKER_COUNT]
+            .iter()
+            .map(|&t| match t {
+                PLAN_NONE => PLAN_NONE,
+                t if t == k => fallback.map_or(PLAN_NONE, shift),
+                t => shift(t),
+            })
+            .collect();
+        self.patch(record + PLAN_ORDER, &places);
+        self.patch(record + PLAN_TAKERS, &takers);
+    }
+
+    /// A player joins the club at squad index `n` (the end): he is listed at
+    /// the end of the bench. A shorter order lists the players it left out
+    /// as well, as the game shows unlisted players as "---".
+    fn plan_after_addition(&mut self, index: usize, n: usize) {
+        let Some(record) = self.plan_record(index) else { return };
+        let Some(mut order) = self.plan_order(record, n) else { return };
+        order.extend(order.len() as u8..=n as u8);
+        order.resize(MAX_ROSTER, PLAN_NONE);
+        self.patch(record + PLAN_ORDER, &order);
+    }
+
+    /// Other clubs whose squad order leaves players out, lists a player
+    /// twice or names a squad index the squad doesn't have: the game shows
+    /// such players as "---" in the Squad List. The managed club and clubs
+    /// sharing a record with another club are left out.
+    pub fn squad_order_issues(&self) -> Vec<usize> {
+        let records: Vec<(usize, usize)> = (0..self.teams.len())
+            .filter(|&i| Some(i) != self.managed_team)
+            .filter_map(|i| self.plan_record(i).map(|r| (i, r)))
+            .collect();
+        let mut uses: BTreeMap<usize, usize> = BTreeMap::new();
+        for (_, r) in &records {
+            *uses.entry(*r).or_default() += 1;
+        }
+        records
+            .into_iter()
+            .filter(|&(i, r)| {
+                let n = self.club_roster(i).len();
+                uses[&r] == 1 && (STARTING_XI..=MAX_ROSTER).contains(&n) && self.plan_order(r, n).is_none_or(|o| o.len() < n)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Make every club from `squad_order_issues` list its whole squad: valid
+    /// places stay where they are, a gap in the starting XI gets an unlisted
+    /// player (a goalkeeper in goal when one is known), the other unlisted
+    /// players go to the end of the bench. Captain and set-piece takers that
+    /// name no squad player go to the first outfield starter.
+    pub fn repair_squad_orders(&mut self) -> Result<&Operation, Error> {
+        let clubs = self.squad_order_issues();
+        if clubs.is_empty() {
+            return Err(Error::new("Every club lists all its players. Nothing was changed."));
+        }
+        self.atomic(Redo::RepairOrders, move |g| {
+            for &club in &clubs {
+                let record = g.plan_record(club).expect("club with a squad order");
+                let squad = g.club_roster(club);
+                let n = squad.len();
+                let places = g.data[record + PLAN_ORDER..][..n].to_vec();
+                let mut used = HashSet::new();
+                let mut order: Vec<Option<u8>> =
+                    places.iter().map(|&x| ((x as usize) < n && used.insert(x)).then_some(x)).collect();
+                let mut missing: Vec<u8> = (0..n as u8).filter(|x| !used.contains(x)).collect();
+                let keeper = |x: &u8| g.goalkeepers.contains(&squad[*x as usize].player_id);
+                for j in 0..STARTING_XI {
+                    if order[j].is_none() && !missing.is_empty() {
+                        let pick = if j == 0 { missing.iter().position(keeper).unwrap_or(0) } else { 0 };
+                        order[j] = Some(missing.remove(pick));
+                    }
+                }
+                let mut full: Vec<u8> = order.iter().take(STARTING_XI).flatten().copied().collect();
+                full.extend(order[STARTING_XI..].iter().flatten());
+                full.extend(missing);
+                let first_outfield = full.get(1).copied().unwrap_or(0);
+                let takers: Vec<u8> = g.data[record + PLAN_TAKERS..][..PLAN_TAKER_COUNT]
+                    .iter()
+                    .map(|&t| if t != PLAN_NONE && t as usize >= n { first_outfield } else { t })
+                    .collect();
+                full.resize(MAX_ROSTER, PLAN_NONE);
+                g.patch(record + PLAN_ORDER, &full);
+                g.patch(record + PLAN_TAKERS, &takers);
+            }
+            let mut names: Vec<String> = clubs.iter().take(3).map(|&i| g.teams[i].name.clone()).collect();
+            if clubs.len() > 3 {
+                names.push(format!("{} more", clubs.len() - 3));
+            }
+            Ok(format!("Squad lists repaired for {} club(s) ({})", clubs.len(), names.join(", ")))
+        })
     }
 
     /// Remove the player's row from the managed club's "My Team" list (later
@@ -1206,7 +1432,7 @@ impl MasterLeague {
         if delta < 0 && units < 0 {
             // Already below zero: the whole payment is missing.
             let short = if old < 0 { -delta } else { -units };
-            return Err(Error::new(format!("Not enough transfer budget: {} short.", fmt_eur(short * MONEY_UNIT))));
+            return Err(Error::new(format!("Not enough transfer budget, {} short.", fmt_eur(short * MONEY_UNIT))));
         }
         self.set_transfer_units(off, units.min(i32::MAX as i64))
     }
@@ -1230,7 +1456,7 @@ impl MasterLeague {
                 g.set_u32(off + SALARY_BUDGET_OFFSET, eur_to_units(salary_eur), "Salary budget")?;
                 changes.push(format!("salary budget {} → {}", fmt_eur(before.salary_eur), fmt_eur(salary_eur)));
             }
-            Ok(format!("Finances: {}", changes.join("; ")))
+            Ok(format!("Finances, {}", changes.join(", ")))
         })
     }
 
@@ -1264,7 +1490,7 @@ impl MasterLeague {
             for offset in g.manager_names.clone() {
                 g.patch(offset, &bytes);
             }
-            Ok(format!("Manager: \"{before}\" → \"{name}\""))
+            Ok(format!("Manager name \"{before}\" → \"{name}\""))
         })
     }
 
@@ -1279,7 +1505,7 @@ impl MasterLeague {
         }
         let roster = self.club_roster(index);
         let table = ContractTable::detect(&self.data, index, &roster)
-            .map_err(|e| Error::new(format!("Couldn't read the contracts of {}: {e}", self.teams[index].name)))?;
+            .map_err(|e| Error::new(format!("Couldn't read the contracts of {}. {e}", self.teams[index].name)))?;
         let count = table.contracts(&self.data, index).len();
         self.managed_team = Some(index);
         self.contracts = Some(table);
@@ -1332,6 +1558,22 @@ impl MasterLeague {
         Date::new(year, month, day).unwrap_or(Date { year, month: 6, day: 30 })
     }
 
+    /// The latest end a new contract may have: five seasons after the one
+    /// being played, the longest the game offers. Longer contracts (2035 and
+    /// later) were reported to crash the game at a season change (The Gaffer, pc512v).
+    pub fn longest_contract_end(&self) -> Date {
+        let second_half = self.game_date.is_some_and(|d| d.month >= 7);
+        self.contract_end_in(if second_half { 6 } else { 5 })
+    }
+
+    fn check_contract_length(&self, end: Date) -> Result<(), Error> {
+        let longest = self.longest_contract_end();
+        if end > longest {
+            return Err(Error::new(format!("A contract can run until {longest} at the latest, five seasons after this one.")));
+        }
+        Ok(())
+    }
+
     // --- transfers --------------------------------------------------------
     pub fn transfer(&mut self, req: TransferRequest) -> Result<&Operation, Error> {
         if let Source::Club(i) = req.source
@@ -1382,10 +1624,13 @@ impl MasterLeague {
             .map(|i| self.teams[i].name.clone())
             .collect();
         if !elsewhere.is_empty() {
-            return Err(Error::new(format!("The player is also listed at another club: {}", elsewhere.join(", "))));
+            return Err(Error::new(format!("The player is also listed at another club ({}).", elsewhere.join(", "))));
         }
         if incoming && (req.salary_eur.is_none() || req.contract_end.is_none()) {
             return Err(Error::new("Enter a salary and contract end date for a player joining your club."));
+        }
+        if incoming && let Some(end) = req.contract_end {
+            self.check_contract_length(end)?;
         }
         let Some(today) = self.game_date else {
             return Err(Error::new("Couldn't read the in-game date from the save, so nothing was changed."));
@@ -1394,7 +1639,7 @@ impl MasterLeague {
             self.refuse_agreed_deal(self.contracts.as_ref().unwrap(), &player)?;
         }
         let label = req.name.clone().unwrap_or_else(|| format!("ID {}", req.player_id));
-        let header = format!("{label}: {} → {}", self.source_name(req.source), self.teams[req.dest].name);
+        let header = format!("{label}, transfer from {} to {}", self.source_name(req.source), self.teams[req.dest].name);
         self.atomic(Redo::Transfer(req.clone()), move |g| {
             let mut parts = vec![header];
             let mut new_contract = None;
@@ -1444,10 +1689,11 @@ impl MasterLeague {
                             g.patch(offset, &bytes);
                         }
                         if !table.find(&g.data, &player).iter().any(|c| c.status == STATUS_AGREED && c.team == table.team_ref) {
-                            return Err(Error::new("Final check failed: the agreed deal can't be read."));
+                            return Err(Error::new("Final check failed. The agreed deal can't be read."));
                         }
-                        parts.push(format!("deal agreed, arrives {arrival}; salary {salary}/yr until {end}"));
-                        return Ok(parts.join("; "));
+                        parts.push(format!("deal agreed, arrives {arrival}"));
+                        parts.push(format!("salary {salary}/yr until {end}"));
+                        return Ok(parts.join(", "));
                     }
                     Err(_) if req.wait_for_window && !deals::in_window(today) => {
                         return Err(Error::new(
@@ -1483,15 +1729,15 @@ impl MasterLeague {
             if let Source::Club(i) = req.source
                 && g.club_roster(i).contains(&player)
             {
-                return Err(Error::new("Final check failed: the player is still at the old club."));
+                return Err(Error::new("Final check failed. The player is still at the old club."));
             }
             if !g.club_roster(req.dest).contains(&player) {
-                return Err(Error::new("Final check failed: the player didn't join the new club."));
+                return Err(Error::new("Final check failed. The player didn't join the new club."));
             }
             if incoming && g.contract_of(&player).is_none() {
-                return Err(Error::new("Final check failed: the new contract can't be read."));
+                return Err(Error::new("Final check failed. The new contract can't be read."));
             }
-            Ok(parts.join("; "))
+            Ok(parts.join(", "))
         })
     }
 
@@ -1554,7 +1800,7 @@ impl MasterLeague {
             self.refuse_agreed_deal(&table, &player)?;
         } else if !table.find(&self.data, &player).is_empty() {
             return Err(Error::new(format!(
-                "Player ID {} is already in a negotiation or under contract in the game; finish or cancel that there first.",
+                "Player ID {} is already in a negotiation or under contract in the game. Finish or cancel that there first.",
                 player.player_id
             )));
         }
@@ -1573,7 +1819,7 @@ impl MasterLeague {
         };
         let label = req.name.clone().unwrap_or_else(|| format!("ID {}", req.player_id));
         let header = format!(
-            "{label}: loan {} → {} until {}, moves {arrival}",
+            "{label} on loan from {} to {} until {}, moves {arrival}",
             self.teams[from].name, self.teams[to].name, req.loan_end
         );
         self.atomic(Redo::Loan(req.clone()), move |g| {
@@ -1586,9 +1832,9 @@ impl MasterLeague {
                 parts.push(format!("fee {} {}", if req.outgoing { "received" } else { "paid" }, fmt_eur(req.fee_eur)));
             }
             if !DealTables::locate(&g.data, &table, g.layout)?.has_agreed_offer(&g.data, &player) {
-                return Err(Error::new("Final check failed: the agreed loan can't be read."));
+                return Err(Error::new("Final check failed. The agreed loan can't be read."));
             }
-            Ok(parts.join("; "))
+            Ok(parts.join(", "))
         })
     }
 
@@ -1660,9 +1906,10 @@ impl MasterLeague {
         if salary_eur < 0 {
             return Err(Error::new("The salary can't be negative."));
         }
+        self.check_contract_length(end)?;
         let units = u32::try_from(div_round_even(salary_eur, SALARY_UNIT as i64)).unwrap_or(u32::MAX);
         let release = release_eur.map(release_units).transpose()?;
-        let old = self.contract_of(&player).ok_or_else(|| Error::new("This player's contract couldn't be found; nothing was changed."))?;
+        let old = self.contract_of(&player).ok_or_else(|| Error::new("This player's contract couldn't be found. Nothing was changed."))?;
         if old.salary_units == units && old.end == end && release.is_none_or(|r| r == old.release_units) {
             return Err(Error::new("Nothing was changed."));
         }
@@ -1685,20 +1932,20 @@ impl MasterLeague {
                 c.salary_units == units && c.end == end && release.is_none_or(|r| r == c.release_units)
             });
             let Some(new) = new else {
-                return Err(Error::new("Final check failed: the new contract can't be read."));
+                return Err(Error::new("Final check failed. The new contract can't be read."));
             };
             let clause = |u: u32| if u == 0 { "none".to_string() } else { fmt_eur(u as i64 * SALARY_UNIT as i64) };
             let mut text = format!(
-                "{label}: contract {}/yr until {} → {}/yr until {end}",
+                "{label}, contract {}/yr until {} → {}/yr until {end}",
                 fmt_eur(old.annual_eur() as i64),
                 old.end,
                 fmt_eur(units as i64 * SALARY_UNIT as i64)
             );
             if new.release_units != old.release_units {
-                text += &format!("; release clause {} → {}", clause(old.release_units), clause(new.release_units));
+                text += &format!(", release clause {} → {}", clause(old.release_units), clause(new.release_units));
             }
             if request_open {
-                text += " (answers the game's renewal request: running game only)";
+                text += " (answers the game's renewal request, running game only)";
             }
             Ok(text)
         })
@@ -1733,7 +1980,7 @@ impl MasterLeague {
             let (offset, bytes, contract) = table.removal(&g.data, &player, club)?;
             g.patch(offset, &bytes);
             let mut parts = vec![
-                format!("{label}: released from {}", g.teams[club].name),
+                format!("{label} released from {}", g.teams[club].name),
                 format!("contract of {}/yr until {} removed", fmt_eur(contract.annual_eur() as i64), contract.end),
             ];
             if pay {
@@ -1744,9 +1991,9 @@ impl MasterLeague {
             g.remove_from_squad(club, &player)?;
             g.drop_from_my_team(club, &player);
             if g.club_roster(club).contains(&player) || g.contract_of(&player).is_some() {
-                return Err(Error::new("Final check failed: the player is still at your club."));
+                return Err(Error::new("Final check failed. The player is still at your club."));
             }
-            Ok(parts.join("; "))
+            Ok(parts.join(", "))
         })
     }
 
@@ -1797,10 +2044,10 @@ impl MasterLeague {
             .find(|f| f.index == index)
             .ok_or_else(|| Error::new("This isn't one of your club's league matches."))?;
         if !f.played {
-            return Err(Error::new("This match hasn't been played yet: play it in the game first, then make it a win here."));
+            return Err(Error::new("This match hasn't been played yet. Play it in the game first, then make it a win here."));
         }
         if our_goals <= their_goals {
-            return Err(Error::new("Choose a winning score: your goals must be more than the opponent's."));
+            return Err(Error::new("Choose a winning score. Your goals must be more than the opponent's."));
         }
         let (home, away) = if f.home == me { (our_goals, their_goals) } else { (their_goals, our_goals) };
         if (home, away) == (f.home_goals, f.away_goals) {
@@ -1814,10 +2061,10 @@ impl MasterLeague {
             }
             let after = league.matches.fixture(&g.data, index);
             if (after.home_goals, after.away_goals) != (home, away) || !after.played {
-                return Err(Error::new("Final check failed: the new score can't be read."));
+                return Err(Error::new("Final check failed. The new score can't be read."));
             }
             Ok(format!(
-                "{label} round {}: {} {}–{} {} → {home}–{away}",
+                "{label}, round {}, {} {}–{} {} → {home}–{away}",
                 f.round,
                 g.club_name(f.home),
                 f.home_goals,
@@ -1853,7 +2100,7 @@ impl MasterLeague {
     /// are compressed back into their container, which can change its size.
     fn build_save(&self) -> Result<(Vec<u8>, crypto::SaveFile), Error> {
         if !self.changes_are_journaled() {
-            return Err(Error::new("Unexpected changes found in the save; nothing was saved."));
+            return Err(Error::new("Unexpected changes found in the save. Nothing was saved."));
         }
         if let Some(op) = self.history.iter().find(|op| op.live_only) {
             return Err(Error::new(format!(
@@ -1880,7 +2127,7 @@ impl MasterLeague {
             || check.serial != save.serial
             || check.file_header != save.file_header
         {
-            return Err(Error::new("Couldn't confirm the new file is correct; nothing was written."));
+            return Err(Error::new("Couldn't confirm the new file is correct. Nothing was written."));
         }
         Ok((out, check))
     }
@@ -1895,7 +2142,7 @@ impl MasterLeague {
             Some(t) => std::path::absolute(t).map_err(|e| Error::new(e.to_string()))?,
             None => self.path.clone(),
         };
-        let io = |e: std::io::Error| Error::new(format!("Couldn't write the file: {e}"));
+        let io = |e: std::io::Error| Error::new(format!("Couldn't write the file ({e})."));
         let mut backup = None;
         if target.exists() {
             let folder = target.parent().unwrap_or(Path::new(".")).join(BACKUP_DIR);

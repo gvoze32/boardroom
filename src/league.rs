@@ -24,8 +24,10 @@
 //!
 //! The game ranks the Premier League by points, goal difference and goals
 //! (equal clubs share a position) and Serie A by points only; a table that
-//! follows neither, or that doesn't add up to its played matches (a points
-//! deduction, say), is never changed.
+//! follows neither is never changed. A new score changes the two clubs' rows
+//! by the difference between the old and the new result, so whatever else the
+//! table holds (a points deduction, matches some databases count without a
+//! result in the save) stays as it is.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -227,6 +229,34 @@ impl Record {
         }
     }
 
+    /// `add` undone; `None` when the record doesn't hold such a result.
+    fn remove(&mut self, scored: u8, conceded: u8, away: bool) -> Option<()> {
+        let (scored, conceded) = (scored as u32, conceded as u32);
+        let mut r = *self;
+        r.played = r.played.checked_sub(1)?;
+        r.goals_for = r.goals_for.checked_sub(scored)?;
+        r.goals_against = r.goals_against.checked_sub(conceded)?;
+        if away {
+            r.away_goals_for = r.away_goals_for.checked_sub(scored)?;
+        }
+        match scored.cmp(&conceded) {
+            std::cmp::Ordering::Greater => {
+                r.won = r.won.checked_sub(1)?;
+                r.points = r.points.checked_sub(3)?;
+                if away {
+                    r.away_won = r.away_won.checked_sub(1)?;
+                }
+            }
+            std::cmp::Ordering::Equal => {
+                r.drawn = r.drawn.checked_sub(1)?;
+                r.points = r.points.checked_sub(1)?;
+            }
+            std::cmp::Ordering::Less => r.lost = r.lost.checked_sub(1)?,
+        }
+        *self = r;
+        Some(())
+    }
+
     pub fn goal_difference(&self) -> i64 {
         self.goals_for as i64 - self.goals_against as i64
     }
@@ -356,23 +386,13 @@ impl League {
         self.matches.fixtures(data).filter(|f| f.competition == self.table.competition && f.involves(club)).collect()
     }
 
-    /// Records of the table's clubs from the played matches, with the score of
-    /// match `changed` replaced when given.
-    fn records(&self, data: &[u8], changed: Option<(usize, u8, u8)>) -> Result<HashMap<u32, Record>, Error> {
-        let mut records: HashMap<u32, Record> = self.table.clubs.iter().map(|c| (*c, Record::default())).collect();
-        for f in self.matches.fixtures(data).filter(|f| f.played && f.competition == self.table.competition) {
-            let (home_goals, away_goals) = match changed {
-                Some((index, h, a)) if index == f.index => (h, a),
-                _ => (f.home_goals, f.away_goals),
-            };
-            for (club, scored, conceded, away) in [(f.home, home_goals, away_goals, false), (f.away, away_goals, home_goals, true)] {
-                records
-                    .get_mut(&club)
-                    .ok_or_else(|| Error::new("A league match involves a club that isn't in the league table."))?
-                    .add(scored, conceded, away);
-            }
-        }
-        Ok(records)
+    /// The old result taken out of the club's row and the new one put in.
+    /// `None` when the row can't hold the old result.
+    fn rescored(record: Record, old: (u8, u8), new: (u8, u8), away: bool) -> Option<Record> {
+        let mut r = record;
+        r.remove(old.0, old.1, away)?;
+        r.add(new.0, new.1, away);
+        Some(r)
     }
 
     /// The bytes to write for a new score of a played league match: the score
@@ -389,17 +409,21 @@ impl League {
             return Err(Error::new(format!("Enter at most {MAX_GOALS} goals.")));
         }
         let rows = self.table.standings(data);
-        let before = self.records(data, None)?;
-        if rows.iter().any(|r| before[&r.club] != r.record) {
-            return Err(Error::new(
-                "The league table in this save doesn't add up to its results (for example after a points deduction), \
-                 so it can't be changed safely.",
-            ));
-        }
         let order = Order::of(&rows)
             .ok_or_else(|| Error::new("The order of this league's table isn't understood, so it can't be changed safely."))?;
-        let after = self.records(data, Some((index, home_goals, away_goals)))?;
-        let mut new: Vec<Standing> = rows.iter().map(|r| Standing { record: after[&r.club], ..*r }).collect();
+        let (old_home, old_away) = (f.home_goals, f.away_goals);
+        let mut new = rows.clone();
+        for (club, old, score, away) in
+            [(f.home, (old_home, old_away), (home_goals, away_goals), false), (f.away, (old_away, old_home), (away_goals, home_goals), true)]
+        {
+            let row = new
+                .iter_mut()
+                .find(|r| r.club == club)
+                .ok_or_else(|| Error::new("A league match involves a club that isn't in the league table."))?;
+            row.record = Self::rescored(row.record, old, score, away).ok_or_else(|| {
+                Error::new("The league table in this save doesn't include this match, so it can't be changed safely.")
+            })?;
+        }
         // Stable: clubs that stay level keep their order.
         new.sort_by_key(|s| std::cmp::Reverse(order.key(&s.record)));
         let positions = order.positions(&new);

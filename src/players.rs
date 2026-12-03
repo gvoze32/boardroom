@@ -74,9 +74,9 @@ fn decompress_wesys(raw: &[u8]) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(expected);
     ZlibDecoder::new(&raw[16..16 + compressed])
         .read_to_end(&mut out)
-        .map_err(|e| Error::new(format!("WESYS zlib: {e}")))?;
+        .map_err(|e| Error::new(format!("WESYS zlib error ({e})")))?;
     if expected != 0 && out.len() != expected {
-        return Err(Error::new(format!("WESYS payload is {} bytes; expected {expected}", out.len())));
+        return Err(Error::new(format!("WESYS payload is {} bytes, expected {expected}", out.len())));
     }
     Ok(out)
 }
@@ -122,7 +122,7 @@ impl PlayerCatalog {
     pub fn load_playerbin(&mut self, raw: &[u8], source: &str) -> Result<usize, Error> {
         let data = decompress_wesys(raw)?;
         if data.len() % PLAYERBIN_RECORD_SIZE != 0 {
-            return Err(Error::new(format!("{source}: Player.bin has an unexpected size.")));
+            return Err(Error::new(format!("Player.bin in {source} has an unexpected size.")));
         }
         let mut count = 0;
         for base in (0..data.len()).step_by(PLAYERBIN_RECORD_SIZE) {
@@ -147,9 +147,9 @@ impl PlayerCatalog {
 
     /// Load Player.bin from a CPK; returns 0 when the archive has none.
     pub fn load_cpk(&mut self, path: &Path) -> Result<usize, Error> {
-        let file = File::open(path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+        let file = File::open(path).map_err(|e| Error::new(format!("Couldn't open {} ({e}).", path.display())))?;
         // SAFETY: the archive is opened read-only and only read while mapped.
-        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| Error::new(format!("Couldn't read {} ({e}).", path.display())))?;
         let Some(raw) = cpk::read_member(&map, cpk::PLAYER_BIN_MEMBER)? else {
             return Ok(0);
         };
@@ -183,7 +183,7 @@ impl PlayerCatalog {
     }
 
     pub fn load_edit(&mut self, path: &Path) -> Result<usize, Error> {
-        let blob = std::fs::read(path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+        let blob = std::fs::read(path).map_err(|e| Error::new(format!("Couldn't read {} ({e}).", path.display())))?;
         let save = crypto::unpack(&blob, false)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if save.file_type() != "EDIT" {
@@ -192,7 +192,7 @@ impl PlayerCatalog {
         let data = &save.data;
         let used = if data.len() == EDIT_DATA_SIZE { u16_at(data, EDIT_PLAYER_COUNT_OFFSET) as usize } else { usize::MAX };
         if used > EDIT_MAX_PLAYERS {
-            return Err(Error::new(format!("{name}: the EDIT data wasn't recognised.")));
+            return Err(Error::new(format!("The EDIT data in {name} wasn't recognised.")));
         }
         let mut count = 0;
         for index in 0..used {

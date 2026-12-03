@@ -21,13 +21,11 @@
 - **pes-file-reader** (leo-grayrat) was used as research reference only (money
   unit, club table, integrity chain). No code is included.
 - **The Gaffer** (RicksTheGaffer): https://github.com/RicksTheGaffer/the-gaffer.
-  Its GafferLive / `memlive.py` measurements on FL26, FL Mod Studio and FL27
-  are the source of where the running game keeps the Master League, player
-  records, contracts, renewal requests and in-game date in memory
-  (`src/live.rs`), and of the release clause field in the contract. Facts
-  only: its repository has no licence, and no code is included. The transfer
+  Its measurements (no code, the repository has no licence) are the source of
+  where the running game keeps the Master League in memory (`src/live.rs`),
+  of the release clause field and of each club's squad order. The transfer
   routines the app calls in the running game were worked out separately from
-  FL_2027.exe, checked against The Gaffer's 28 routine signatures.
+  FL_2027.exe. Checked up to release pc513z (2 December 2026).
 - `data/FL2622wc_players.txt` is the ID/name list shipped with
   FL26 Transfer Editor v0.5.1, and `data/FL2710_players.txt` an ID/name list
   for Football Life 2027. Both are embedded in the binary as fallback name

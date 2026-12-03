@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use eframe::egui::{self, RichText, vec2};
+use eframe::egui::{self, RichText, Theme, vec2};
 use egui_extras::{Column, TableBuilder};
 use boardroom::contracts::{Contract, Date};
 use boardroom::{deals, export};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::theme::{self, Tone};
+use crate::theme::{self, Glyph, Tone};
 
 /// Built-in ID/name lists, the fallback under the game folder and EDIT file.
 const FL26_NAMES: &str = include_str!("../data/FL2622wc_players.txt");
@@ -53,7 +53,7 @@ fn arrival_text(today: Date, wait_for_window: bool) -> String {
     if day == today.next_day() {
         day.to_string()
     } else {
-        format!("{day} (the transfer window is closed until then)")
+        format!("{day}, when the transfer window opens")
     }
 }
 
@@ -103,6 +103,9 @@ struct Settings {
     /// Managed club per save path.
     #[serde(default)]
     clubs: HashMap<String, usize>,
+    /// Dark theme; light when off.
+    #[serde(default)]
+    dark: bool,
 }
 
 impl Settings {
@@ -388,7 +391,7 @@ fn search_combo<T: Copy + PartialEq>(
         .selected_text(selected_text)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show_ui(ui, |ui| {
-            ui.add(egui::TextEdit::singleline(filter).hint_text("Search…").desired_width(width - 20.0)).request_focus();
+            ui.add(egui::TextEdit::singleline(filter).hint_text("Search").desired_width(width - 20.0)).request_focus();
             let q = normal(filter);
             // Only the visible rows are laid out: a Mod Studio world lists thousands of clubs.
             let shown: Vec<&(String, T)> = items.iter().filter(|(l, _)| q.is_empty() || normal(l).contains(&q)).collect();
@@ -492,6 +495,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (tx, rx) = channel();
         let settings = Settings::load();
+        cc.egui_ctx.set_theme(if settings.dark { Theme::Dark } else { Theme::Light });
         let currency = settings
             .currency
             .as_deref()
@@ -637,7 +641,7 @@ impl App {
                             }
                             let answered = match report.requests_answered {
                                 0 => String::new(),
-                                n => format!(" {n} of them answered the game's renewal request, as \"Accept Terms\" does."),
+                                n => format!(" {n} of them also accepted the game's renewal request, like Accept Terms does."),
                             };
                             let mut text = if done.is_empty() {
                                 String::new()
@@ -646,16 +650,16 @@ impl App {
                             };
                             if !report.deal_slots.is_empty() {
                                 text += &format!(
-                                    "{} transfer(s) or loan(s) agreed. Go back to the game and advance one day: the \
-                                     game completes them at the end of the day (or on their arrival date), and \
-                                     this app tells you when it has.\n\n",
+                                    "{} transfer(s) or loan(s) agreed. Go back to the game and advance one day. The \
+                                     game completes them at the end of that day, or on their arrival date, and \
+                                     Boardroom tells you when it's done.\n\n",
                                     report.deal_slots.len()
                                 );
                                 self.status = "Advance one day in the game to complete the deals.".into();
                                 self.watch_deals(ctx, report.deal_slots, deals);
                             }
-                            text += "Check it in the game, then save there as usual. Saving this file here as well \
-                                     is not needed.";
+                            text += "Check the changes in the game, then save there as usual. You don't need to save \
+                                     here too.";
                             MessageDialog::new().set_title("Written into the game").set_description(text).show();
                         }
                         Err(e) => self.fail("Couldn't write into the running game", &e),
@@ -666,15 +670,15 @@ impl App {
                         Ok(outcomes) => {
                             let failed: Vec<String> = outcomes
                                 .iter()
-                                .filter_map(|(name, r)| r.as_ref().err().map(|e| format!("{name}: {e}")))
+                                .filter_map(|(name, r)| r.as_ref().err().map(|e| format!("{name} ({e})")))
                                 .collect();
                             if failed.is_empty() {
                                 self.status = format!("The game completed {} deal(s). Save in the game.", outcomes.len());
                                 MessageDialog::new()
                                     .set_title("Deals completed")
                                     .set_description(format!(
-                                        "The game completed {} transfer(s)/loan(s). Check them in the game, then save \
-                                         there.",
+                                        "The game completed {} transfer(s) or loan(s). Check them in the game, then \
+                                         save there.",
                                         outcomes.len()
                                     ))
                                     .show();
@@ -682,8 +686,8 @@ impl App {
                                 self.fail(
                                     "Deals not completed",
                                     &Error::new(format!(
-                                        "The game didn't complete:\n{}\n\nDon't save in the game: load your last save \
-                                         there and open it here again.",
+                                        "These deals were not completed.\n{}\n\nDon't save in the game. Load your last \
+                                         save there and open it here again.",
                                         failed.join("\n")
                                     )),
                                 );
@@ -697,7 +701,7 @@ impl App {
     }
 
     fn fail(&mut self, title: &str, e: &Error) {
-        self.status = format!("Error: {e}");
+        self.status = e.to_string();
         error_dialog(title, &e.to_string());
     }
 
@@ -751,13 +755,11 @@ impl App {
     }
 
     fn opened(&mut self, game: MasterLeague, edit: Option<PlayerCatalog>) {
-        let mut msg = String::from("Save opened.");
+        let mut msg = String::from("Save opened");
         // The EDIT file sits next to the save; only when it doesn't does setup ask for it.
         self.edit_names = edit.map(|catalog| ("EDIT00000000".to_string(), catalog));
-        self.rebuild_names();
-        for e in [&game.finance_error, &game.manager_error, &game.players_error].into_iter().flatten() {
-            msg += &format!(" WARNING: {e}");
-        }
+        let warnings: Vec<String> =
+            [&game.finance_error, &game.manager_error, &game.players_error].into_iter().flatten().map(|e| e.to_string()).collect();
         let mut items: Vec<(String, usize)> =
             game.teams.iter().map(|t| (format!("{} ({}) #{}", t.name, t.abbr, t.index), t.index)).collect();
         items.sort_by_cached_key(|(l, _)| normal(l));
@@ -768,10 +770,15 @@ impl App {
         self.settings.store();
         let described = game.described_club;
         if let Some(date) = game.game_date {
-            msg += &format!(" In-game date: {date}.");
+            msg += &format!(", in-game date {date}");
+        }
+        msg += ".";
+        for e in warnings {
+            msg += &format!(" {e}");
         }
         self.game = Some(game);
-        self.club_info = "First choose the club you manage (needed to buy or sell players).".into();
+        self.rebuild_names();
+        self.club_info = "Choose the club you manage before you buy or sell players.".into();
         self.source = SourceFilter::All;
         self.selected = None;
         self.dest = None;
@@ -821,12 +828,12 @@ impl App {
         let Some(game) = self.game.as_mut() else { return };
         match game.write(target.as_deref()) {
             Ok((target, backup)) => {
-                let note = backup.as_ref().map(|b| format!("\nBackup of the old file: {}", b.display())).unwrap_or_default();
-                self.status = format!("Saved: {}.", target.display());
+                let note = backup.as_ref().map(|b| format!("\nThe old file was backed up to {}", b.display())).unwrap_or_default();
+                self.status = format!("Saved to {}.", target.display());
                 MessageDialog::new()
                     .set_title("Saved")
                     .set_description(format!(
-                        "Save written and checked:\n{}{note}\n\nLoad this save in the game and check your squad and finances.",
+                        "The save was written and checked.\n{}{note}\n\nLoad it in the game and check your squad and finances.",
                         target.display()
                     ))
                     .show();
@@ -889,7 +896,7 @@ impl App {
                 }
                 let club = match source {
                     Source::Club(i) => game.teams[i].name.clone(),
-                    Source::Others => "Others (national team, check in game)".into(),
+                    Source::Others => "No club or national team (check in game)".into(),
                 };
                 let (wage, wage_eur) = if Some(source) == mine.map(Source::Club) {
                     match game.contract_of(&player) {
@@ -1011,7 +1018,7 @@ impl App {
             "Release player",
             &format!(
                 "Release {name}?\nHis contract ends and he leaves your squad without a new club. Releasing hasn't been \
-                 tested in the game yet: after loading the save, check that he is listed as a free agent."
+                 tested in the game yet, so check after loading the save that he is listed as a free agent."
             ),
         ) {
             return;
@@ -1146,7 +1153,7 @@ impl App {
             };
         };
         if mode == Mode::Ai {
-            return vec!["Transfer between two AI clubs: only the squads change. Their fees and contracts stay the same.".into()];
+            return vec!["Transfer between two AI clubs. Only the squads change, fees and contracts stay the same.".into()];
         }
         let Ok(fee) = self.from_display(if self.fee.trim().is_empty() { "0" } else { &self.fee }) else {
             return vec!["The fee isn't a valid amount.".into()];
@@ -1158,37 +1165,37 @@ impl App {
             let sign = if mode == Mode::In { -1 } else { 1 };
             if let (true, Some(f)) = (self.use_tb, &fin) {
                 lines.push(format!(
-                    "Transfer budget: {} → {}",
+                    "Transfer budget {} → {}",
                     self.to_display(f.transfer_eur),
                     self.to_display(f.transfer_eur + sign * fee)
                 ));
             }
             if let Some(today) = game.game_date {
                 lines.push(format!(
-                    "Loan agreed now: the game moves the player on {}. His contract stays with the club that loans him out.",
+                    "If you agree the loan now, the game moves the player on {}. His contract stays with the club that loans him out.",
                     arrival_text(today, self.wait_window)
                 ));
             }
             lines.push("The game stores no wage for a loan, so there is nothing to enter. Loans haven't been tested in the game yet.".into());
         } else if mode == Mode::In {
             if let (true, Some(f)) = (self.use_tb, &fin) {
-                lines.push(format!("Transfer budget: {} → {}", self.to_display(f.transfer_eur), self.to_display(f.transfer_eur - fee)));
+                lines.push(format!("Transfer budget {} → {}", self.to_display(f.transfer_eur), self.to_display(f.transfer_eur - fee)));
             }
             if let Some(f) = &fin {
                 let left = f.salary_eur - wages;
                 lines.push(match self.from_display(&self.salary) {
-                    Ok(wage) => format!("Salary budget left (in game): {} → {}", self.to_display(left), self.to_display(left - wage)),
-                    Err(()) => format!("Salary budget left (in game): {}", self.to_display(left)),
+                    Ok(wage) => format!("Salary budget left in game {} → {}", self.to_display(left), self.to_display(left - wage)),
+                    Err(()) => format!("Salary budget left in game {}", self.to_display(left)),
                 });
             }
             if let Some(today) = game.game_date {
                 lines.push(format!(
-                    "Deal agreed now: the player joins on {}, when the game moves him. Until then he shows in your negotiations.",
+                    "If you agree the deal now, he joins on {}. Until then he shows in your negotiations.",
                     arrival_text(today, self.wait_window)
                 ));
             }
             if matches!(self.selected, Some((Source::Others, _))) && fee != 0 {
-                lines.push("A player without a club only negotiates his salary in the game; leave the fee at 0.".into());
+                lines.push("A player without a club only negotiates his salary in the game. Leave the fee at 0.".into());
             }
         } else {
             let contract = self.selected.and_then(|(_, p)| game.contract_of(&p));
@@ -1197,7 +1204,7 @@ impl App {
                 None => lines.push("This player's contract couldn't be found, so the transfer will be cancelled.".into()),
             }
             if let (true, Some(f)) = (self.use_tb, &fin) {
-                lines.push(format!("Transfer budget: {} → {}", self.to_display(f.transfer_eur), self.to_display(f.transfer_eur + fee)));
+                lines.push(format!("Transfer budget {} → {}", self.to_display(f.transfer_eur), self.to_display(f.transfer_eur + fee)));
             }
         }
         if game.finance_error.is_some() && self.use_tb {
@@ -1364,8 +1371,8 @@ impl App {
         let deals_note = if plan.deals.is_empty() {
             String::new()
         } else {
-            "\n\nTransfers and loans are agreed in the game and completed by it at the end of the day (advance one \
-             day), or on their arrival date. Back up your save folder first: this is new."
+            "\n\nTransfers and loans are agreed in the game and completed at the end of the day (advance one day) \
+             or on their arrival date. This is new, so back up your save folder first."
                 .to_string()
         };
         if !confirm(
@@ -1381,7 +1388,7 @@ impl App {
         let extra = self.game_exes();
         let deals: Vec<String> = plan.deals.iter().map(|d| d.label.clone()).collect();
         self.live_busy = true;
-        self.status = "Writing into the running game…".into();
+        self.status = "Writing into the running game".into();
         self.spawn(ctx, move || Job::Live { count, deals, result: live::write_to_game(&plan, &extra) });
     }
 
@@ -1421,11 +1428,18 @@ impl App {
             ui.vertical(|ui| {
                 ui.add_space(2.0);
                 ui.label(RichText::new("Boardroom").heading().strong().color(theme::accent(ui)));
-                ui.label(RichText::new("Master League transfers, contracts, budget & league results · Football Life 2027 / 2026 / PES 2021").color(theme::muted(ui)));
+                ui.label(RichText::new("Master League editor for Football Life 2027, Football Life 2026 and PES 2021").color(theme::muted(ui)));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Check for updates").clicked() {
+                if theme::glyph_icon_button(ui, Glyph::Update).on_hover_text("Check for updates").clicked() {
                     self.check_updates(&ctx, true);
+                }
+                let dark = ui.visuals().dark_mode;
+                let (glyph, hint) = if dark { (Glyph::Sun, "Light mode") } else { (Glyph::Moon, "Dark mode") };
+                if theme::glyph_icon_button(ui, glyph).on_hover_text(hint).clicked() {
+                    self.settings.dark = !dark;
+                    self.settings.store();
+                    ctx.set_theme(if dark { Theme::Light } else { Theme::Dark });
                 }
                 ui.label(RichText::new(format!("v{}", update::CURRENT_VERSION)).small().color(theme::muted(ui)));
                 if self.busy > 0 {
@@ -1458,7 +1472,7 @@ impl App {
     }
 
     fn currency_combo(&mut self, ui: &mut egui::Ui) {
-        ui.label("Currency:");
+        ui.label("Currency");
         let before = self.currency;
         egui::ComboBox::from_id_salt("currency")
             .selected_text(CURRENCIES[self.currency].0)
@@ -1480,7 +1494,7 @@ impl App {
     }
 
     fn open_edit(&mut self, ctx: &egui::Context) {
-        let Some(path) = FileDialog::new().set_title("EDIT file (EDIT00000000, in the save folder)").pick_file() else { return };
+        let Some(path) = FileDialog::new().set_title("Choose the EDIT file (EDIT00000000 in the save folder)").pick_file() else { return };
         self.spawn(ctx, move || {
             let mut catalog = PlayerCatalog::default();
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1492,6 +1506,10 @@ impl App {
     fn rebuild_names(&mut self) {
         let fl27 = self.game.as_ref().is_some_and(|g| g.is_fl27());
         self.catalog = layered_names(fl27, self.game_names.as_ref(), self.edit_names.as_ref().map(|(_, c)| c));
+        if let Some(game) = self.game.as_mut() {
+            game.goalkeepers =
+                self.catalog.players.values().filter(|p| p.position == Some("GK")).map(|p| p.player_id).collect();
+        }
         self.results_dirty = true;
     }
 
@@ -1514,7 +1532,7 @@ impl App {
                     ui.add_space(10.0);
                     ui.label(RichText::new("Get started").heading().strong());
                     ui.label(
-                        RichText::new("Do these steps once: the app remembers them and next time opens the editor by itself.")
+                        RichText::new("You only do this once. Next time the app remembers your choices and opens the editor right away.")
                             .color(muted),
                     );
                     ui.add_space(8.0);
@@ -1523,17 +1541,17 @@ impl App {
                         step_title(ui, 1, "Open your Master League save", Some(self.ready() && self.edit_names.is_some()));
                         ui.label(
                             RichText::new(
-                                "In the game, save first and go back to the main menu. Saves are named like ML00000001; \
-                                 you can also drop the file on this window.",
+                                "Save in the game first and go back to the main menu. Saves are named like ML00000001. \
+                                 You can also drop the file on this window.",
                             )
                             .color(muted),
                         );
                         ui.horizontal_wrapped(|ui| {
                             ui.add_enabled_ui(self.busy == 0, |ui| {
                                 let open = if self.game.is_none() {
-                                    theme::primary_button(ui, "Open ML save…")
+                                    theme::primary_button(ui, "Open ML save")
                                 } else {
-                                    theme::secondary_button("Open another save…")
+                                    theme::secondary_button("Open another save")
                                 };
                                 if ui.add(open).clicked() {
                                     self.open_save(&ctx);
@@ -1541,7 +1559,7 @@ impl App {
                             });
                             if let Some(g) = &self.game {
                                 let file = g.path.file_name().unwrap_or_default().to_string_lossy();
-                                let (text, path) = (format!("{file}  ·  {}", g.game), g.path.display().to_string());
+                                let (text, path) = (format!("{file} ({})", g.game), g.path.display().to_string());
                                 ui.horizontal(|ui| theme::chip(ui, Tone::Ok, text)).response.on_hover_text(path);
                             }
                         });
@@ -1551,19 +1569,19 @@ impl App {
                             let mine = self.game.as_ref().and_then(|g| g.managed_team);
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.strong("Your club:");
-                                let text = mine.map(|i| self.club_label(i)).unwrap_or_else(|| "— choose —".into());
+                                ui.strong("Your club");
+                                let text = mine.map(|i| self.club_label(i)).unwrap_or_else(|| "Choose your club".into());
                                 let items = self.club_items.clone();
                                 if let Some(index) = search_combo(ui, "my_club", 360.0, &text, &mut self.my_club_filter, &items) {
                                     self.set_managed_club(index);
                                 }
                                 if let (Some(g), Some(i)) = (&self.game, mine) {
-                                    let counts = format!("{}/40 players · {} contracts", g.roster(Source::Club(i)).len(), g.contract_count());
+                                    let counts = format!("{}/40 players, {} contracts", g.roster(Source::Club(i)).len(), g.contract_count());
                                     ui.label(RichText::new(counts).color(muted));
                                 }
                             });
                             if mine.is_none() {
-                                theme::chip(ui, Tone::Warn, "Your club wasn't found in the save; choose it.");
+                                theme::chip(ui, Tone::Warn, "Your club wasn't found in the save. Pick it from the list.");
                             }
                             if !self.club_info.is_empty() {
                                 ui.label(RichText::new(&self.club_info).color(muted));
@@ -1572,8 +1590,8 @@ impl App {
                             ui.horizontal_wrapped(|ui| match &self.edit_names {
                                 Some((name, _)) => theme::chip(ui, Tone::Ok, format!("{name} found next to the save")),
                                 None => {
-                                    theme::chip(ui, Tone::Warn, "EDIT00000000 wasn't found next to the save; choose it.");
-                                    if ui.add_enabled(self.busy == 0, theme::primary_button(ui, "Open EDIT file…")).clicked() {
+                                    theme::chip(ui, Tone::Warn, "EDIT00000000 wasn't found next to the save. Open it by hand.");
+                                    if ui.add_enabled(self.busy == 0, theme::primary_button(ui, "Open EDIT file")).clicked() {
                                         self.open_edit(&ctx);
                                     }
                                 }
@@ -1586,16 +1604,16 @@ impl App {
                         step_title(ui, 2, "Choose the game folder", Some(self.game_names.is_some()));
                         ui.label(
                             RichText::new(
-                                "The folder where the game is installed (the one with the download folder). It fills in the \
-                                 names, positions, ages and OVR of all players. Remembered for next time.",
+                                "The folder where the game is installed, the one with the download folder in it. Boardroom \
+                                 reads player names, positions, ages and OVR from it and remembers it for next time.",
                             )
                             .color(muted),
                         );
                         ui.horizontal_wrapped(|ui| {
                             let pick = if self.game_names.is_some() {
-                                theme::secondary_button("Change game folder…")
+                                theme::secondary_button("Change game folder")
                             } else {
-                                theme::primary_button(ui, "Game folder…")
+                                theme::primary_button(ui, "Choose game folder")
                             };
                             if ui.add_enabled(self.busy == 0, pick).clicked() {
                                 self.pick_game_folder(&ctx);
@@ -1611,7 +1629,7 @@ impl App {
 
                     ui.horizontal(|ui| {
                         let done = self.setup_done();
-                        if ui.add_enabled(done, theme::primary_button(ui, "Continue →")).clicked() {
+                        if ui.add_enabled(done, theme::primary_button(ui, "Continue")).clicked() {
                             self.setup = false;
                         }
                         if !done {
@@ -1643,19 +1661,19 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 if let Some(g) = &self.game {
                     let file = g.path.file_name().unwrap_or_default().to_string_lossy();
-                    let (text, path) = (format!("{file}  ·  {}", g.game), g.path.display().to_string());
+                    let (text, path) = (format!("{file} ({})", g.game), g.path.display().to_string());
                     ui.horizontal(|ui| theme::chip(ui, Tone::Ok, text)).response.on_hover_text(path);
                     if let Some(i) = g.managed_team {
                         ui.add_space(8.0);
                         ui.strong(self.club_label(i));
-                        let counts = format!("{}/40 players · {} contracts", g.roster(Source::Club(i)).len(), g.contract_count());
+                        let counts = format!("{}/40 players, {} contracts", g.roster(Source::Club(i)).len(), g.contract_count());
                         ui.label(RichText::new(counts).color(muted));
                     }
                 }
                 ui.add_space(8.0);
                 self.currency_combo(ui);
                 ui.add_space(8.0);
-                if ui.button("Change save / setup…").clicked() {
+                if ui.button("Change setup").clicked() {
                     (self.setup, self.setup_auto) = (true, false);
                 }
             });
@@ -1667,14 +1685,13 @@ impl App {
 
     fn tabs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (tab, title) in [
-                (Tab::Transfer, "Player transfers"),
-                (Tab::Squad, "My squad & contracts"),
-                (Tab::Budget, "Budget & manager"),
-                (Tab::League, "League results"),
+            for (tab, glyph, title) in [
+                (Tab::Transfer, Glyph::Transfer, "Player transfers"),
+                (Tab::Squad, Glyph::Squad, "My squad & contracts"),
+                (Tab::Budget, Glyph::Budget, "Budget & manager"),
+                (Tab::League, Glyph::League, "League results"),
             ] {
-                let text = RichText::new(title).strong().size(15.0);
-                if ui.add(egui::Button::selectable(self.tab == tab, text).min_size(vec2(150.0, 32.0))).clicked() {
+                if theme::tab_button(ui, self.tab == tab, glyph, title).clicked() {
                     self.tab = tab;
                 }
             }
@@ -1689,15 +1706,15 @@ impl App {
         let undoable = !self.live_busy && self.game.as_ref().is_some_and(|g| g.history.len() > in_game);
         ui.horizontal(|ui| {
             theme::section_title(ui, "Unsaved changes");
-            if ui.add_enabled(undoable, egui::Button::new("↶ Undo last change")).clicked() {
+            if ui.add_enabled(undoable, egui::Button::new("Undo last change")).clicked() {
                 let game = self.game.as_mut().unwrap();
                 match game.undo() {
-                    Ok(text) => self.status = format!("Undone: {text}"),
+                    Ok(text) => self.status = format!("Undone, {text}"),
                     Err(e) => error_dialog("Couldn't do that", &e.to_string()),
                 }
                 self.after_change();
             }
-            if ui.add_enabled(undoable, egui::Button::new("✖ Cancel all changes")).clicked()
+            if ui.add_enabled(undoable, egui::Button::new("Cancel all changes")).clicked()
                 && confirm("Cancel changes", "Discard all unsaved changes? The save file is not touched.")
             {
                 let game = self.game.as_mut().unwrap();
@@ -1710,7 +1727,7 @@ impl App {
                 self.after_change();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(pending, theme::secondary_button("Save as…")).clicked()
+                if ui.add_enabled(pending, theme::secondary_button("Save as")).clicked()
                     && let Some(path) = FileDialog::new()
                         .set_title("Save as")
                         .set_file_name(self.game.as_ref().unwrap().path.file_name().unwrap_or_default().to_string_lossy())
@@ -1718,7 +1735,7 @@ impl App {
                 {
                     self.save(Some(path));
                 }
-                if ui.add_enabled(pending, theme::primary_button(ui, "Save")).clicked() {
+                if ui.add_enabled_ui(pending, |ui| theme::primary_glyph_button(ui, Glyph::Save, "Save")).inner.clicked() {
                     let name = self.game.as_ref().unwrap().path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     if confirm(
                         "Save",
@@ -1764,7 +1781,7 @@ impl App {
         });
         if let Some(index) = cancel {
             match self.game.as_mut().unwrap().cancel(index) {
-                Ok(text) => self.status = format!("Cancelled: {text}"),
+                Ok(text) => self.status = format!("Cancelled, {text}"),
                 Err(e) => error_dialog("Couldn't cancel", &e.to_string()),
             }
             self.after_change();
@@ -1780,26 +1797,27 @@ impl App {
         };
         let mine = game.managed_team;
         ui.horizontal(|ui| {
-            ui.label("Search (name/ID):");
-            if ui.add(egui::TextEdit::singleline(&mut self.query).desired_width(220.0)).changed() {
+            ui.label("Search");
+            if ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Name or ID").desired_width(220.0)).changed() {
                 self.results_dirty = true;
             }
-            ui.label("From:");
+            ui.label("From");
             let mut sources = vec![("All clubs".to_string(), SourceFilter::All)];
             if mine.is_some() {
                 sources.push(("My club".into(), SourceFilter::Mine));
             }
-            sources.push(("Others (national team, no club)".into(), SourceFilter::Others));
+            sources.push(("No club or national team".into(), SourceFilter::Others));
             sources.extend(self.club_items.iter().map(|(l, i)| (l.clone(), SourceFilter::Club(*i))));
             let text = sources.iter().find(|(_, v)| *v == self.source).map(|(l, _)| l.clone()).unwrap_or_default();
             if let Some(source) = search_combo(ui, "source", 320.0, &text, &mut self.source_filter, &sources) {
                 self.source = source;
                 self.results_dirty = true;
             }
-            ui.weak(format!("{} players", fmt_int(self.results.len() as i64)));
+            let n = self.results.len();
+            ui.label(RichText::new(format!("{} {}", fmt_int(n as i64), if n == 1 { "player" } else { "players" })).color(theme::muted(ui)));
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Position:");
+            ui.label("Position");
             let before = self.position;
             egui::ComboBox::from_id_salt("position").width(70.0).selected_text(self.position.unwrap_or("All")).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.position, None, "All");
@@ -1809,18 +1827,18 @@ impl App {
             });
             let mut changed = before != self.position;
             ui.add_space(8.0);
-            ui.label("OVR:");
+            ui.label("OVR");
             changed |= ui.add(egui::DragValue::new(&mut self.ovr.0).range(OVR_RANGE.0..=self.ovr.1)).changed();
             ui.label("to");
             changed |= ui.add(egui::DragValue::new(&mut self.ovr.1).range(self.ovr.0..=OVR_RANGE.1)).changed();
             ui.add_space(8.0);
-            ui.label("Age:");
+            ui.label("Age");
             changed |= ui.add(egui::DragValue::new(&mut self.age.0).range(AGE_RANGE.0..=self.age.1)).changed();
             ui.label("to");
             changed |= ui.add(egui::DragValue::new(&mut self.age.1).range(self.age.0..=AGE_RANGE.1)).changed();
             let filtered = self.position.is_some() || self.ovr != OVR_RANGE || self.age != AGE_RANGE;
             let clear = ui.add_enabled(filtered, egui::Button::new("Clear filters")).on_hover_text(
-                "Position, OVR and age come from the game folder or EDIT file; players without them are hidden while a filter is on.",
+                "Position, OVR and age come from the game folder or EDIT file. Players without them are hidden while a filter is on.",
             );
             if clear.clicked() {
                 (self.position, self.ovr, self.age) = (None, OVR_RANGE, AGE_RANGE);
@@ -1830,7 +1848,7 @@ impl App {
                 self.results_dirty = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.results.is_empty(), egui::Button::new("Export list (CSV)…")).clicked() {
+                if ui.add_enabled(!self.results.is_empty(), egui::Button::new("Export CSV")).clicked() {
                     self.export_results();
                 }
             });
@@ -1858,7 +1876,7 @@ impl App {
             .column(Column::initial(220.0).clip(true))
             .column(Column::initial(130.0))
             .column(Column::exact(80.0))
-            .header(22.0, |mut header| {
+            .header(theme::HEADER_HEIGHT, |mut header| {
                 for title in ["Player", "Pos", "Age", "OVR", "Club", "Salary/yr (your club)", "ID"] {
                     header.col(|ui| {
                         ui.strong(title);
@@ -1866,7 +1884,7 @@ impl App {
                 }
             })
             .body(|body| {
-                body.rows(20.0, self.results.len(), |mut row| {
+                body.rows(theme::ROW_HEIGHT, self.results.len(), |mut row| {
                     let r = &self.results[row.index()];
                     row.set_selected(self.selected == Some((r.source, r.player)));
                     row.col(|ui| {
@@ -1906,7 +1924,7 @@ impl App {
             Some((source, player)) => {
                 let info = self.catalog.get(player.player_id);
                 format!(
-                    "{} · {} · age {} · OVR {} · {}",
+                    "{}, {}, age {}, OVR {}, {}",
                     info.name,
                     info.position.unwrap_or("-"),
                     info.age.map_or("-".into(), |a| a.to_string()),
@@ -1936,7 +1954,7 @@ impl App {
             ui.strong(player);
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("To club:");
+            ui.label("To club");
             let text = self.dest.and_then(|d| dest_items.iter().find(|(_, i)| *i == d)).map(|(l, _)| l.clone()).unwrap_or_default();
             if let Some(d) = search_combo(ui, "dest", 360.0, &text, &mut self.dest_filter, &dest_items) {
                 self.dest = Some(d);
@@ -1950,16 +1968,16 @@ impl App {
         let incoming = mode == Some(Mode::In);
         ui.horizontal_wrapped(|ui| {
             ui.label(match (loan, mode == Some(Mode::Out)) {
-                (true, true) => "Loan fee received:",
-                (true, false) => "Loan fee:",
-                (false, true) => "Fee received:",
-                (false, false) => "Transfer fee:",
+                (true, true) => "Loan fee received",
+                (true, false) => "Loan fee",
+                (false, true) => "Fee received",
+                (false, false) => "Transfer fee",
             })
-            .on_hover_text("Filled in for each player to sign with the median release clause of your similar players (see below); 0 for a player without a club.");
+            .on_hover_text("Filled in with the median release clause of your similar players (see below). 0 for a player without a club.");
             ui.add_enabled_ui(money, |ui| ui.add(egui::TextEdit::singleline(&mut self.fee).hint_text("e.g. 12.5m").desired_width(130.0)));
             ui.add_space(8.0);
             if loan {
-                ui.label("Loan until:");
+                ui.label("Loan until");
                 let (year, month, day) = &mut self.loan_end;
                 ui.add(egui::DragValue::new(year).range(2000..=2150)).on_hover_text("Year");
                 ui.add(egui::DragValue::new(month).range(1..=12)).on_hover_text("Month");
@@ -1972,12 +1990,12 @@ impl App {
                 }
                 return;
             }
-            ui.label("Salary per year:").on_hover_text("Filled in for each player with a normal salary for your club (see below).");
+            ui.label("Salary per year").on_hover_text("Filled in with a normal salary for your club (see below).");
             ui.add_enabled_ui(incoming, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.salary).hint_text("e.g. 1.2m").desired_width(130.0))
             });
             ui.add_space(8.0);
-            ui.label("Contract until:");
+            ui.label("Contract until");
             ui.add_enabled_ui(incoming, |ui| {
                 ui.add(egui::DragValue::new(&mut self.end_year).range(2000..=2150)).on_hover_text("Year");
                 ui.add(egui::DragValue::new(&mut self.end_month).range(1..=12)).on_hover_text("Month");
@@ -1992,9 +2010,9 @@ impl App {
         });
         ui.horizontal(|ui| {
             if !loan {
-                ui.label("Release clause:").on_hover_text("Filled in with the median release clause of your similar players. Leave empty for no release clause.");
+                ui.label("Release clause").on_hover_text("Filled in with the median release clause of your similar players. Leave empty for no release clause.");
                 ui.add_enabled_ui(incoming, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.release).hint_text("empty = none").desired_width(110.0))
+                    ui.add(egui::TextEdit::singleline(&mut self.release).hint_text("None").desired_width(110.0))
                 });
                 ui.add_space(12.0);
             }
@@ -2002,12 +2020,12 @@ impl App {
             ui.add_enabled_ui(loan || incoming, |ui| ui.checkbox(&mut self.wait_window, "Wait for transfer window"))
                 .response
                 .on_hover_text(
-                    "Ticked: while the window is closed the deal waits in your negotiations and the player arrives \
-                     when the next window opens (1 July or 1 January), as in the game. Unticked: he arrives the next day.",
+                    "When ticked and the window is closed, the deal waits in your negotiations and the player arrives \
+                     when the next window opens (1 July or 1 January), as in the game. When unticked, he arrives the next day.",
                 );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can = self.busy == 0 && mode.is_some();
-                if ui.add_enabled(can, theme::primary_button(ui, if loan { "Loan →" } else { "Transfer →" })).clicked() {
+                if ui.add_enabled(can, theme::primary_button(ui, if loan { "Confirm loan" } else { "Confirm transfer" })).clicked() {
                     self.do_transfer();
                 }
             });
@@ -2024,18 +2042,18 @@ impl App {
     /// Explains where the prefilled terms of an incoming player came from.
     fn suggestion_text(&self) -> String {
         let Some(t) = self.suggestion else {
-            return "No suggestion for this player (his OVR or your squad's contracts are unknown): enter the fee and salary yourself.".into();
+            return "No suggestion for this player because his OVR or your squad's contracts are unknown. Enter the fee and salary yourself.".into();
         };
         let ovr = if t.ovr_min == t.ovr_max { t.ovr_min.to_string() } else { format!("{}–{}", t.ovr_min, t.ovr_max) };
         let from_club = matches!(self.selected, Some((Source::Club(_), _)));
         let price = match (t.price_eur, from_club) {
-            (Some(p), true) => format!("fee and release clause {}", self.to_display(p)),
-            (Some(p), false) => format!("no fee (no club), release clause {}", self.to_display(p)),
-            (None, _) => "no fee or release clause (none of them has a clause)".into(),
+            (Some(p), true) => format!("Fee and release clause {}", self.to_display(p)),
+            (Some(p), false) => format!("No fee (no club), release clause {}", self.to_display(p)),
+            (None, _) => "No fee or release clause (none of them has a clause)".into(),
         };
         let years = if t.years == 1 { "1 year".into() } else { format!("{} years", t.years) };
         format!(
-            "Medians of your {} players with OVR {ovr}: {price}, salary {}/yr, {years}. Change anything you like.",
+            "Suggested from the medians of your {} players with OVR {ovr}. {price}, salary {}/yr, {years}.",
             t.peers,
             self.to_display(t.salary_eur)
         )
@@ -2047,7 +2065,7 @@ impl App {
             return;
         };
         let Some(club) = game.managed_team else {
-            ui.label("First choose the club you manage (above).");
+            ui.label("Choose the club you manage first (above).");
             return;
         };
         let club = game.teams[club].name.clone();
@@ -2061,28 +2079,28 @@ impl App {
         let loaned_out = count(|w| matches!(w, Whereabouts::LoanedOut { .. }));
         let muted = theme::muted(ui);
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("{club} · {}/40 players", self.squad.len() - loaned_out));
+            ui.strong(format!("{club}, {}/40 players", self.squad.len() - loaned_out));
             if loaned_in > 0 {
                 ui.label(format!("{loaned_in} loaned in"));
             }
             if loaned_out > 0 {
                 ui.label(format!("{loaned_out} loaned out"));
             }
-            ui.label(format!("Wages: {}/yr", self.to_display(wages)));
+            ui.label(format!("Wages {}/yr", self.to_display(wages)));
             if committed != wages {
-                ui.label(format!("Agreed signings: +{}/yr", self.to_display(committed - wages)));
+                ui.label(format!("Agreed signings +{}/yr", self.to_display(committed - wages)));
             }
             if let Some(left) = left {
-                ui.label(format!("Salary budget left (in game): {}", self.to_display(left)));
+                ui.label(format!("Salary budget left in game {}", self.to_display(left)));
             }
             if let Some(d) = date {
-                ui.label(RichText::new(format!("In-game date: {d}")).color(muted));
+                ui.label(RichText::new(format!("In-game date {d}")).color(muted));
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Search (name/ID):");
-            ui.add(egui::TextEdit::singleline(&mut self.squad_query).desired_width(200.0));
-            ui.label("Show:");
+            ui.label("Search");
+            ui.add(egui::TextEdit::singleline(&mut self.squad_query).hint_text("Name or ID").desired_width(200.0));
+            ui.label("Show");
             let current = SquadView::ALL.iter().find(|(v, _)| *v == self.squad_view).map_or("", |(_, l)| *l);
             egui::ComboBox::from_id_salt("squad_view").selected_text(current).show_ui(ui, |ui| {
                 for (view, label) in SquadView::ALL {
@@ -2094,7 +2112,7 @@ impl App {
             theme::chip(ui, tone, format!("{expiring} contracts end within {EXPIRING_MONTHS} months"));
             ui.checkbox(&mut self.expiring_only, "Show only these");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.squad.is_empty(), egui::Button::new("Export squad (CSV)…")).clicked() {
+                if ui.add_enabled(!self.squad.is_empty(), egui::Button::new("Export CSV")).clicked() {
                     self.export_squad();
                 }
             });
@@ -2134,7 +2152,7 @@ impl App {
             .column(Column::exact(90.0))
             .column(Column::initial(240.0).clip(true))
             .column(Column::exact(80.0))
-            .header(22.0, |mut header| {
+            .header(theme::HEADER_HEIGHT, |mut header| {
                 for title in
                     ["Player", "Pos", "Age", "OVR", "Salary/yr", "Contract until", "Release clause", "Months left", "Loan", "ID"]
                 {
@@ -2144,7 +2162,7 @@ impl App {
                 }
             })
             .body(|body| {
-                body.rows(20.0, shown.len(), |mut row| {
+                body.rows(theme::ROW_HEIGHT, shown.len(), |mut row| {
                     let r = &self.squad[shown[row.index()]];
                     row.set_selected(self.squad_selected == Some(r.player));
                     let expiring = Self::is_expiring(r);
@@ -2190,11 +2208,11 @@ impl App {
             theme::section_title(ui, "Contract");
             ui.label(match row.whereabouts {
                 Whereabouts::LoanedIn { .. } => format!(
-                    "{}: {}. His contract stays with his own club, so there is nothing to renew or release.",
+                    "{} is {}. His contract stays with his own club, so there is nothing to renew or release.",
                     row.info.name,
                     row.status.to_lowercase()
                 ),
-                _ => format!("{}: no contract with your club, so there is nothing to renew or release.", row.info.name),
+                _ => format!("{} has no contract with your club, so there is nothing to renew or release.", row.info.name),
             });
             return;
         };
@@ -2210,16 +2228,16 @@ impl App {
         let info = theme::tone_color(ui, Tone::Info);
         ui.horizontal_wrapped(|ui| {
             theme::section_title(ui, "Contract");
-            ui.strong(format!("{name} · {current}/yr until {}", contract.end));
+            ui.strong(format!("{name}, {current}/yr until {}", contract.end));
             if loaned_out {
                 ui.label(RichText::new(&status).color(info));
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Salary per year:");
+            ui.label("Salary per year");
             ui.add(egui::TextEdit::singleline(&mut self.renew_salary).desired_width(130.0));
             ui.add_space(8.0);
-            ui.label("Contract until:");
+            ui.label("Contract until");
             let (year, month, day) = &mut self.renew_end;
             ui.add(egui::DragValue::new(year).range(2000..=2150)).on_hover_text("Year");
             ui.add(egui::DragValue::new(month).range(1..=12)).on_hover_text("Month");
@@ -2232,7 +2250,7 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Release clause:").on_hover_text("Leave empty for no release clause.");
+            ui.label("Release clause").on_hover_text("Leave empty for no release clause.");
             ui.add(egui::TextEdit::singleline(&mut self.renew_release).desired_width(110.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add_enabled(self.busy == 0, theme::primary_button(ui, "Apply contract")).clicked() {
@@ -2243,7 +2261,7 @@ impl App {
         if let (Some(left), Ok(wage)) = (left, self.from_display(&self.renew_salary)) {
             let after = left + contract.annual_eur() as i64 - wage;
             ui.label(
-                RichText::new(format!("Salary budget left (in game): {} → {}", self.to_display(left), self.to_display(after)))
+                RichText::new(format!("Salary budget left in game {} → {}", self.to_display(left), self.to_display(after)))
                     .color(info),
             );
         }
@@ -2252,14 +2270,14 @@ impl App {
         if loaned_out {
             ui.horizontal_wrapped(|ui| {
                 theme::section_title(ui, "Release");
-                ui.label("He is on loan: the game ends the loan first, so he can't be released now.");
+                ui.label("He is out on loan. The game has to end the loan before he can be released.");
             });
             return;
         }
         let remaining = months_left.map(|m| contract.annual_eur() as i64 * m as i64 / 12);
         ui.horizontal_wrapped(|ui| {
             theme::section_title(ui, "Release");
-            ui.label("Compensation:");
+            ui.label("Compensation");
             ui.add(egui::TextEdit::singleline(&mut self.compensation).desired_width(130.0));
             if let Some(remaining) = remaining
                 && ui
@@ -2277,7 +2295,7 @@ impl App {
             });
         });
         if let (true, Some(t), Ok(fee)) = (self.release_use_tb, transfer, self.from_display(&self.compensation)) {
-            ui.label(RichText::new(format!("Transfer budget: {} → {}", self.to_display(t), self.to_display(t - fee))).color(info));
+            ui.label(RichText::new(format!("Transfer budget {} → {}", self.to_display(t), self.to_display(t - fee))).color(info));
         }
         if finance_error && self.release_use_tb {
             ui.label(
@@ -2287,7 +2305,7 @@ impl App {
         }
         ui.label(
             RichText::new(
-                "The player leaves your squad without a club. Not tested in the game yet: after loading, check that he is a free agent.",
+                "The player leaves your squad without a club. This isn't tested in the game yet, so check after loading that he is a free agent.",
             )
             .color(theme::tone_color(ui, Tone::Warn)),
         );
@@ -2316,12 +2334,12 @@ impl App {
             theme::section_title(ui, "Finances");
             if let Some(e) = finance_error {
                 theme::callout(ui, Tone::Warn, |ui| {
-                    ui.label(format!("The budget can't be edited: {e}"));
+                    ui.label(format!("The budget can't be edited. {e}"));
                 });
                 return;
             }
             egui::Grid::new("budget").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label(format!("Transfer budget ({symbol}):"));
+                ui.label(format!("Transfer budget ({symbol})"));
                 ui.add(budget_field(&mut self.tb));
                 ui.horizontal(|ui| {
                     for m in [10, 50, 100] {
@@ -2331,7 +2349,7 @@ impl App {
                     }
                 });
                 ui.end_row();
-                ui.label(format!("Salary budget ({symbol}):"));
+                ui.label(format!("Salary budget ({symbol})"));
                 ui.add(budget_field(&mut self.sb));
                 ui.horizontal(|ui| {
                     for m in [5, 20] {
@@ -2347,19 +2365,19 @@ impl App {
                 self.apply_finances();
             }
             ui.add_space(8.0);
-            ui.label(RichText::new("Both amounts are as shown in the game. You can type amounts like 12,500,000, 12.5m or 750k; they are saved in steps of €100.").color(muted));
+            ui.label(RichText::new("Both amounts are as shown in the game. You can type amounts like 12,500,000, 12.5m or 750k. They are saved in steps of €100.").color(muted));
             if let Some(f) = saved {
                 if has_club {
                     ui.label(
                         RichText::new(format!(
-                            "The save stores a yearly salary budget of {}; the game shows it minus your club's salaries, agreed signings included ({}).",
+                            "The save stores a yearly salary budget of {}. The game shows it minus your club's salaries of {}, agreed signings included.",
                             self.to_display(f.salary_eur),
                             self.to_display(wages)
                         ))
                         .color(muted),
                     );
                 } else {
-                    theme::chip(ui, Tone::Warn, "Choose your club first: until then the salary budget can't be shown as in the game.");
+                    theme::chip(ui, Tone::Warn, "Choose your club first. Until then the salary budget can't be shown as in the game.");
                 }
             }
         });
@@ -2373,12 +2391,31 @@ impl App {
                 return;
             }
             ui.horizontal(|ui| {
-                ui.label("Manager name:");
+                ui.label("Manager name");
                 ui.add(budget_field(&mut self.manager));
             });
             ui.add_space(8.0);
             if ui.add_enabled(self.busy == 0, theme::primary_button(ui, "Apply name")).clicked() {
                 self.apply_manager();
+            }
+        });
+        ui.add_space(8.0);
+        let issues = self.game.as_ref().map_or(0, |g| g.squad_order_issues().len());
+        theme::card(ui, |ui| {
+            theme::section_title(ui, "Squad lists of other clubs");
+            if issues == 0 {
+                theme::chip(ui, Tone::Ok, "Every other club lists all its players.");
+                return;
+            }
+            theme::chip(
+                ui,
+                Tone::Warn,
+                format!("{issues} club(s) leave players out of their squad list. The game shows those players as \"---\"."),
+            );
+            ui.add_space(8.0);
+            if ui.add_enabled(self.busy == 0, theme::primary_button(ui, "Repair squad lists")).clicked() {
+                let result = self.game.as_mut().unwrap().repair_squad_orders().map(|_| ());
+                self.applied(result);
             }
         });
     }
@@ -2389,7 +2426,7 @@ impl App {
             return;
         };
         if game.managed_team.is_none() {
-            ui.label("First choose the club you manage (above).");
+            ui.label("Choose the club you manage first (above).");
             return;
         }
         let date = game.game_date;
@@ -2400,7 +2437,7 @@ impl App {
             Some(Ok(tab)) => tab,
             Some(Err(e)) => {
                 theme::callout(ui, Tone::Warn, |ui| {
-                    ui.add(egui::Label::new(format!("League results can't be changed in this save: {e}")).wrap());
+                    ui.add(egui::Label::new(format!("League results can't be changed in this save. {e}")).wrap());
                 });
                 return;
             }
@@ -2409,17 +2446,17 @@ impl App {
         let played = tab.fixtures.iter().filter(|r| r.fixture.played).count();
         let muted = theme::muted(ui);
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("{} · {played} of {} league matches played", tab.name, tab.fixtures.len()));
+            ui.strong(format!("{}, {played} of {} league matches played", tab.name, tab.fixtures.len()));
             if let Some(d) = date {
-                ui.label(RichText::new(format!("In-game date: {d}")).color(muted));
+                ui.label(RichText::new(format!("In-game date {d}")).color(muted));
             }
         });
         ui.add_space(4.0);
         theme::callout(ui, Tone::Info, |ui| {
             ui.add(
                 egui::Label::new(
-                    "Play or skip the match in the game, save and go back to the main menu. Then pick it here \
-                     and make it a win: the score and the league table change; scorers and player stats stay as played.",
+                    "Play or skip the match in the game, save and go back to the main menu. Then pick it here and \
+                     make it a win. The score and the league table change, scorers and player stats stay as played.",
                 )
                 .wrap(),
             );
@@ -2452,7 +2489,7 @@ impl App {
             .column(Column::exact(56.0))
             .column(Column::initial(170.0).at_least(110.0).clip(true))
             .column(Column::remainder().at_least(48.0))
-            .header(22.0, |mut header| {
+            .header(theme::HEADER_HEIGHT, |mut header| {
                 for title in ["Round", "Date", "Home", "Score", "Away", "Result"] {
                     header.col(|ui| {
                         ui.strong(title);
@@ -2460,7 +2497,7 @@ impl App {
                 }
             })
             .body(|body| {
-                body.rows(20.0, tab.fixtures.len(), |mut row| {
+                body.rows(theme::ROW_HEIGHT, tab.fixtures.len(), |mut row| {
                     let r = &tab.fixtures[row.index()];
                     row.set_selected(self.league_selected == Some(r.fixture.index));
                     let date = r.fixture.date.map(|d| d.to_string()).unwrap_or_default();
@@ -2511,7 +2548,7 @@ impl App {
             .column(Column::exact(52.0))
             .column(Column::exact(36.0))
             .column(Column::exact(36.0))
-            .header(22.0, |mut header| {
+            .header(theme::HEADER_HEIGHT, |mut header| {
                 for title in ["#", "Club", "P", "W", "D", "L", "Goals", "GD", "Pts"] {
                     header.col(|ui| {
                         ui.strong(title);
@@ -2519,7 +2556,7 @@ impl App {
                 }
             })
             .body(|body| {
-                body.rows(20.0, tab.table.len(), |mut row| {
+                body.rows(theme::ROW_HEIGHT, tab.table.len(), |mut row| {
                     let t = &tab.table[row.index()];
                     let r = t.record;
                     let cells = [
@@ -2554,19 +2591,19 @@ impl App {
         let league = tab.name.clone();
         ui.horizontal_wrapped(|ui| {
             theme::section_title(ui, "Make it a win");
-            ui.strong(format!("{league} round {}: {} {} {}", row.fixture.round, row.home, row.score, row.away));
+            ui.strong(format!("{league} round {}, {} {} {}", row.fixture.round, row.home, row.score, row.away));
         });
         let (ours, theirs) = self.win_score;
         let (home, away) = if at_home { (ours, theirs) } else { (theirs, ours) };
         let changed = (home, away) != (row.fixture.home_goals, row.fixture.away_goals);
         ui.horizontal_wrapped(|ui| {
-            ui.label("Your goals:");
+            ui.label("Your goals");
             ui.add(egui::DragValue::new(&mut self.win_score.0).range(0..=MAX_GOALS));
             ui.add_space(8.0);
-            ui.label("Opponent's goals:");
+            ui.label("Opponent's goals");
             ui.add(egui::DragValue::new(&mut self.win_score.1).range(0..=MAX_GOALS));
             ui.add_space(8.0);
-            ui.label(RichText::new(format!("New score: {} {home}–{away} {}", row.home, row.away)).color(theme::tone_color(ui, Tone::Info)));
+            ui.label(RichText::new(format!("New score {} {home}–{away} {}", row.home, row.away)).color(theme::tone_color(ui, Tone::Info)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add_enabled(self.busy == 0 && ours > theirs && changed, theme::primary_button(ui, "Make it a win")).clicked() {
                     self.make_win();
@@ -2578,7 +2615,7 @@ impl App {
         }
         ui.label(
             RichText::new(
-                "Only league matches can be changed. Not tested in the game yet: after loading, check the result and the table.",
+                "Only league matches can be changed. This isn't tested in the game yet, so check the result and the table after loading.",
             )
             .color(theme::tone_color(ui, Tone::Warn)),
         );
@@ -2588,7 +2625,7 @@ impl App {
 /// Numbered setup step: done/required for a needed step (`Some`), optional otherwise.
 fn step_title(ui: &mut egui::Ui, number: usize, title: &str, done: Option<bool>) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{number}. {title}")).strong().size(16.0));
+        ui.label(RichText::new(format!("{number}. {title}")).strong().size(17.5));
         match done {
             Some(true) => theme::chip(ui, Tone::Ok, "Done"),
             Some(false) => theme::chip(ui, Tone::Warn, "Required"),
@@ -2667,7 +2704,9 @@ impl eframe::App for App {
             match self.tab {
                 Tab::Transfer => self.transfer_tab(ui),
                 Tab::Squad => self.squad_tab(ui),
-                Tab::Budget => self.budget_tab(ui),
+                Tab::Budget => {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.budget_tab(ui));
+                }
                 Tab::League => self.league_tab(ui),
             }
         });

@@ -34,7 +34,9 @@ What you can do:
   and signings, sales and loans (the game itself completes those at the end
   of the day).
 
-The app tells you when a new version is available.
+The app tells you when a new version is available. It starts in a light theme.
+The moon button at the top switches to dark (the sun switches back), and the
+app remembers your choice.
 
 ## Download
 
@@ -46,26 +48,26 @@ Go to the [Releases](../../releases) page and download
 1. In the game, save your Master League and **go back to the main menu or close
    the game**.
 2. Open `Boardroom-vX.Y.Z-windows-x64.exe`.
-3. The app starts on **Get started**. Click **Open ML save…**, or drag your
+3. The app starts on **Get started**. Click **Open ML save**, or drag your
    save file onto the window. Saves are in
    `Documents\KONAMI\eFootball PES 2021 SEASON UPDATE\<folder>\save\`
    (Football Life 2027: `Documents\SPGAME\Football Life\2027\save\`)
    and are named like `ML00000001`.
    - The app finds your club and the in-game date by itself; check
      **Your club** and change it if needed.
-4. **Game folder…**: choose the folder where the game is installed. This fills
+4. **Choose game folder**: choose the folder where the game is installed. This fills
    in the names, positions, ages and OVR of all players.
 5. The EDIT file (`EDIT00000000`, with players you edited in the game) is
    loaded by itself from your save folder; only if it isn't there does the
-   app ask for it (**Open EDIT file…**). Its names win over the game folder.
-   Then press **Continue →**.
+   app ask for it (**Open EDIT file**). Its names win over the game folder.
+   Then press **Continue**.
    - The app remembers the save and the game folder: next time it loads them
-     again and opens the tabs by itself. **Change save / setup…** above the
+     again and opens the tabs by itself. **Change setup** above the
      tabs brings this screen back.
 6. **Player transfers** tab: search for a player, fill in **Transfer fee**,
    **Salary per year** and **Contract until** (or click **+1 yr** to **+5 yr**
    from the in-game date) and, if you want one, a **Release clause** (empty =
-   none), then press **Transfer →** below.
+   none), then press **Confirm transfer** below.
    - Picking a player to sign fills in normal terms for your club, medians
      of the 5 players in your squad closest to him in OVR: their
      **Salary per year**, their **Release clause** (of those who have one;
@@ -75,11 +77,11 @@ Go to the [Releases](../../releases) page and download
      the form says which players they came from; change anything you like.
    - You can type amounts like `12,500,000`, `12.5m` or `750k`.
    - **Position**, **OVR** and **Age** narrow the list (players whose OVR or
-     age isn't known are hidden while a filter is on). **Export list (CSV)…**
+     age isn't known are hidden while a filter is on). **Export CSV**
      saves the list as shown.
    - Tick **Loan** to loan the player in (from an AI club) or out (one of
      your players), fill in **Loan fee** and **Loan until** (**31 Dec** or
-     **30 Jun**, the dates the game uses), then press **Loan →**. There is no
+     **30 Jun**, the dates the game uses), then press **Confirm loan**. There is no
      salary to enter: the game stores none for a loan.
    - If you pick one of your own players, the app switches to selling.
    - A player you are already negotiating for in the game is refused: finish
@@ -105,7 +107,7 @@ Go to the [Releases](../../releases) page and download
    - **Release player** ends his contract and takes him out of your squad.
      **Remaining salary** fills in what is still owed until the contract ends;
      with **Pay from transfer budget** it is taken from the budget.
-   - **Export squad (CSV)…** saves the squad with salaries and contract dates.
+   - **Export CSV** saves the squad with salaries and contract dates.
 8. **Budget & manager** tab: the **Finances** box holds both budgets, the
    **Manager** box the manager name; each has its own **Apply** button. Both
    budgets are shown as in the game: the salary budget is what is left after
@@ -165,10 +167,11 @@ as administrator too.
   been played can be changed, and only into a win. Goal scorers, player
   stats, the manager's record and everything else the game did after the match
   stay as they were played (extra goals have no scorer). Cup matches can't be
-  changed: the next round is already drawn with the real winner. A league
-  table that doesn't add up to its results (for example after a points
-  deduction) or that the app can't sort the way the game does is never
-  changed. Matches can't be skipped: the game itself plays every match day.
+  changed: the next round is already drawn with the real winner. Only the two
+  clubs' rows change, by the difference between the old and the new result,
+  so a points deduction stays. A table the app can't sort the way the game
+  does is never changed. Matches can't be skipped: the game itself plays
+  every match day.
 - **Loans** haven't been tested in the game yet, and only up to the day the
   player moves: what the game does when a loan ends is unknown. Check the
   player and your budget in the game after loading. Players without a club,
@@ -177,9 +180,11 @@ as administrator too.
   **My squad & contracts** tab shows him as "no contract" and he can't be
   renewed, released or sold. A player you loaned out keeps his contract with
   you, so his salary still counts in the wages the app shows.
-- **Free agents:** players listed under "Others (national team, no club)" may
-  be free agents in the game. Moving free agents with an editor is known to
-  cause "ghost players", so check them in the game first.
+- **Free agents:** "No club or national team" lists national-team players
+  without a club and the free agents who are in no squad at all, also players
+  released in the game. Your club's youth players are left out. Moving free
+  agents with an editor is known to cause "ghost players", so check a signed
+  free agent in the game after he arrives.
 - **Selling, releasing and moving players between AI clubs** update the
   player's own data in the save the way the game does on a transfer: his
   previous club, join date, competition registrations, shirt number and your
@@ -204,16 +209,16 @@ as administrator too.
   again by the app; none has been loaded in the game after editing yet. Check
   your squad, budget and league table in the game. For FL27 player names, OVR
   and ages, choose the FL27 game folder (step 4).
-- **FL Mod Studio worlds** (such as GigaPack by MatoZanato, about 150 MB
-  saves) open like any other save: the app measures where Mod Studio's bigger
-  tables have moved the budget, manager and transfer lists. Checked on two
-  GigaPack saves (budget, salary budget and manager name match the game);
-  none has been loaded in the game after editing yet. If a save's layout
-  can't be measured, budget, manager and agreed deals are locked instead of
-  guessed. The club list has all the world's clubs (5,080 in GigaPack).
-  Writing into the running game on a GigaPack world is untested: renewals of
-  players past the first 70,000 of the world's player table fail (the game
-  keeps them in another block of memory) and nothing is written.
+- **Very large saves** (worlds with many extra leagues and clubs, about
+  150 MB) open like any other save: the app measures where the bigger tables
+  have moved the budget, manager and transfer lists. Checked on two such
+  saves (budget, salary budget and manager name match the game); none has
+  been loaded in the game after editing yet. If a save's layout can't be
+  measured, budget, manager and agreed deals are locked instead of guessed.
+  The club list has all the world's clubs. Writing into the running game on
+  such a save is untested: renewals of players past the first 70,000 of the
+  world's player table fail (the game keeps them in another block of memory)
+  and nothing is written.
 - **Manager name**: up to v0.3.3 the app showed and changed the wrong coach
   (another club's). It now changes your own manager.
 - **Writing into the running game** has not been tried in the game yet.

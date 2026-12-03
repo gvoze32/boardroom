@@ -55,7 +55,7 @@ pub fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 /// Parse the GitHub "latest release" JSON; `Some` only when it is newer than `current`.
 pub fn newer_release(json: &str, current: &str, platform: &str) -> Result<Option<Release>, Error> {
     let release: GitHubRelease =
-        serde_json::from_str(json).map_err(|e| Error::new(format!("Unexpected reply from GitHub: {e}")))?;
+        serde_json::from_str(json).map_err(|e| Error::new(format!("Unexpected reply from GitHub ({e}).")))?;
     if release.draft || release.prerelease {
         return Ok(None);
     }
@@ -89,10 +89,10 @@ pub fn check() -> Result<Option<Release>, Error> {
         .header("User-Agent", concat!("boardroom/", env!("CARGO_PKG_VERSION")))
         .header("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| Error::new(format!("Couldn't check for updates: {e}")))?
+        .map_err(|e| Error::new(format!("Couldn't check for updates ({e}).")))?
         .body_mut()
         .read_to_string()
-        .map_err(|e| Error::new(format!("Couldn't check for updates: {e}")))?;
+        .map_err(|e| Error::new(format!("Couldn't check for updates ({e}).")))?;
     newer_release(&body, CURRENT_VERSION, PLATFORM)
 }
 
