@@ -332,8 +332,17 @@ fn date_at(raw: &[u8]) -> Option<Date> {
     Date::new(u16::from_le_bytes([raw[0], raw[1]]), raw[2], raw[3]).filter(|d| (2000..=2200).contains(&d.year))
 }
 
-/// The calendar block of FL Mod Studio worlds: season start, a small
-/// counter, the previous day and today, one word each.
+/// In-game date from a calendar block whose last word (today) starts at `i`
+/// (at least 12): season start, a small counter, the previous day and today,
+/// one word each. FL Mod Studio worlds keep it away from `OFF_DATE` in
+/// memory; every save holds one in its data block.
+pub(crate) fn calendar_today(buf: &[u8], i: usize) -> Option<Date> {
+    let today = date_at(&buf[i..])?;
+    let prev = date_at(&buf[i - 4..])?;
+    let start = date_at(&buf[i - 12..])?;
+    (start <= prev && prev <= today && u32_at(buf, i - 8) < 400 && today.year - start.year <= 1).then_some(today)
+}
+
 fn find_date(mem: &dyn Memory, table: u64) -> Option<u64> {
     find_date_in(mem, table, DATE_SCAN).or_else(|| find_date_in(mem, table, DATE_SCAN_FAR))
 }
@@ -344,12 +353,7 @@ fn find_date_in(mem: &dyn Memory, table: u64, range: std::ops::Range<u64>) -> Op
     while at < range.end {
         if let Some(buf) = read_vec(mem, table + at - 16, DATE_SCAN_CHUNK + 16) {
             for i in (16..buf.len() - 3).step_by(4) {
-                let (Some(today), Some(prev), Some(start)) =
-                    (date_at(&buf[i..]), date_at(&buf[i - 4..]), date_at(&buf[i - 12..]))
-                else {
-                    continue;
-                };
-                if start <= prev && prev <= today && u32_at(&buf, i - 8) < 400 && today.year - start.year <= 1 {
+                if calendar_today(&buf, i).is_some() {
                     hits.push(at - 16 + i as u64);
                 }
             }

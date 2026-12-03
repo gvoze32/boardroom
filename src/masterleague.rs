@@ -347,7 +347,7 @@ pub struct MasterLeague {
     pub manager_error: Option<String>,
     /// Every copy of the manager's name field, the coach record first.
     manager_names: Vec<usize>,
-    /// In-game date from the save description.
+    /// In-game date: the data block's calendar, else the save description.
     pub game_date: Option<Date>,
     /// Managed club named in the save description.
     pub described_club: Option<usize>,
@@ -459,12 +459,16 @@ impl MasterLeague {
             self.described_club = (matches.len() == 1).then(|| matches[0]);
         }
         self.league_name = first.and_then(|mut parts| parts.next()).map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
-        self.game_date = lines.next().and_then(|line| {
-            let date = line.split_whitespace().next()?;
-            let mut parts = date.split(['/', '.']).map(|p| p.parse::<u16>().ok());
-            let (d, m, y) = (parts.next()??, parts.next()??, parts.next()??);
-            Date::new(y, u8::try_from(m).ok()?, u8::try_from(d).ok()?)
-        });
+        self.game_date = self.calendar_date().or_else(|| lines.next().and_then(described_date));
+    }
+
+    /// Today from the calendar block `[season start, counter, previous day,
+    /// today]` of the data block (`0xAFBBC4` in FL26 / FL27 saves, elsewhere in
+    /// FL Mod Studio worlds); `None` unless exactly one block matches.
+    fn calendar_date(&self) -> Option<Date> {
+        let mut found = (12..self.data.len().saturating_sub(3)).step_by(4).filter_map(|i| crate::live::calendar_today(&self.data, i));
+        let today = found.next()?;
+        found.next().is_none().then_some(today)
     }
 
     // --- discovery -----------------------------------------------------
@@ -1022,6 +1026,16 @@ impl MasterLeague {
     fn request_open(rows: &[Contract], club: usize) -> bool {
         rows.iter().any(|c| (1..=3).contains(&c.status) && c.club_index() == club)
     }
+}
+
+/// Date line of the save description, as the game's language writes it:
+/// day first (`6/8/2025`, `12.9.2026`, `6-8-2025`) or year first (`2025/8/6`),
+/// maybe followed by the time (`31/8/2027 14:00`).
+fn described_date(line: &str) -> Option<Date> {
+    let mut parts = line.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).map(|p| p.parse::<u16>().ok());
+    let (a, b, c) = (parts.next()??, parts.next()??, parts.next()??);
+    let (y, m, d) = if a > 31 { (a, b, c) } else { (c, b, a) };
+    Date::new(y, u8::try_from(m).ok()?, u8::try_from(d).ok()?)
 }
 
 /// The game's renewal state row of the player: 16 bytes `(internal id,

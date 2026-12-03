@@ -2,6 +2,14 @@
 
 Each release on GitHub shows the section for its version.
 
+## v0.3.7
+
+### Fixed
+- "Couldn't read the in-game date from the save" no longer appears for saves whose description shows the date
+  in another format, or none at all (#4, a new Football Life 2027 Master League on day 1). The date is now read
+  from the game's calendar inside the save; the description is only the fallback, and it may also be written
+  year first (`2026/7/1`) or with dashes (`1-7-2026`).
+
 ## v0.3.6
 
 ### Added

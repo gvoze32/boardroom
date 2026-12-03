@@ -970,3 +970,21 @@ fn date_with_time_in_the_description_is_read() {
     let path = write_save_as(&dir.0.join("ML00000001"), build_data(false), "SP Football Life 2027", "Club 0 / Premier League\n31/8/2027 14:00\nPremier League");
     assert_eq!(MasterLeague::open(&path).unwrap().game_date, Some(date(2027, 8, 31)));
 }
+
+#[test]
+fn calendar_date_is_read_when_the_description_has_none() {
+    // A day-1 save: season start, counter, previous day and today all on the same day.
+    let dir = TempDir::new("calendar-date");
+    let mut data = build_data(false);
+    let day = date(2026, 7, 1).pack();
+    put_words(&mut data, 0xAF_BBC4, &[day, 7, day, day]);
+    let path = write_save_as(&dir.0.join("ML00000001"), data, "SP Football Life 2027", "Club 0 / League");
+    assert_eq!(MasterLeague::open(&path).unwrap().game_date, Some(date(2026, 7, 1)));
+}
+
+#[test]
+fn year_first_date_in_the_description_is_read() {
+    let dir = TempDir::new("year-first-date");
+    let path = write_save_as(&dir.0.join("ML00000001"), build_data(false), "SP Football Life 2027", "Club 0 / League\n2026/7/1\nLeague");
+    assert_eq!(MasterLeague::open(&path).unwrap().game_date, Some(date(2026, 7, 1)));
+}
