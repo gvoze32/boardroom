@@ -2,7 +2,7 @@
 
 Each release on GitHub shows the section for its version.
 
-## Unreleased
+## v0.4.0
 
 ### Added
 - Light and dark theme. The app starts light, the moon / sun button at the top switches it, and the choice is
