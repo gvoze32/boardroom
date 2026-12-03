@@ -265,6 +265,8 @@ pub enum Glyph {
     Moon,
     /// A circular arrow: check for updates.
     Update,
+    /// A left arrow returning along a curved stem.
+    Undo,
 }
 
 const GLYPH_SIZE: f32 = 18.0;
@@ -355,21 +357,19 @@ fn paint_glyph(ui: &Ui, rect: Rect, glyph: Glyph, color: Color32) {
             }
         }
         Glyph::Update => {
-            // Three quarters of a circle, the arrowhead at its end pointing on clockwise.
-            let (r0, from, to) = (0.8f32, -0.3f32, 4.3f32);
-            let arc: Vec<(f32, f32)> = (0..=24)
+            // Clockwise refresh arrow, with a clear gap below the arrowhead.
+            let arc = (0..=24)
                 .map(|i| {
-                    let (s, co) = (from + (to - from) * i as f32 / 24.0).sin_cos();
-                    (r0 * co, r0 * s)
+                    let t = 0.55 + (std::f32::consts::TAU - 1.1) * i as f32 / 24.0;
+                    at(0.72 * t.cos(), 0.72 * t.sin())
                 })
                 .collect();
-            painter.add(line(&arc));
-            let (s, co) = to.sin_cos();
-            let tip = (r0 * co, r0 * s);
-            // Along the circle at the end (direction of travel) and outward from it.
-            let (along, out) = ((-s, co), (co, s));
-            let head = |a: f32, o: f32| (tip.0 - along.0 * a + out.0 * o, tip.1 - along.1 * a + out.1 * o);
-            painter.add(line(&[head(0.45, 0.34), tip, head(0.45, -0.34)]));
+            painter.add(Shape::line(arc, stroke));
+            painter.add(line(&[(0.12, -0.38), (0.62, -0.38), (0.62, -0.88)]));
+        }
+        Glyph::Undo => {
+            painter.add(line(&[(-0.3, -0.8), (-0.8, -0.3), (-0.3, 0.2)]));
+            painter.add(line(&[(-0.8, -0.3), (0.3, -0.3), (0.65, -0.1), (0.8, 0.2), (0.65, 0.55), (0.3, 0.7), (-0.2, 0.7)]));
         }
         Glyph::Moon => {
             // The part of a circle outside a second, offset one, outlined.
@@ -401,19 +401,9 @@ fn paint_glyph(ui: &Ui, rect: Rect, glyph: Glyph, color: Color32) {
     }
 }
 
-/// Red used for removing something.
-pub fn danger(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode { rgb(0xF2, 0x6D, 0x6D) } else { rgb(0xC6, 0x28, 0x28) }
-}
-
-/// Small red ✖ button that removes the item next to it.
-pub fn remove_button(ui: &Ui) -> Button<'static> {
-    let red = danger(ui);
-    Button::new(RichText::new("✖").strong().color(red))
-        .fill(red.gamma_multiply(0.15))
-        .stroke(Stroke::new(1.0, red.gamma_multiply(0.6)))
-        .min_size(vec2(24.0, 22.0))
-        .corner_radius(CornerRadius::same(RADIUS / 2))
+/// Undo one pending change, without relying on a font symbol.
+pub fn undo_change_button(ui: &mut Ui) -> Response {
+    glyph_icon_button(ui, Glyph::Undo)
 }
 
 /// Plain button with the same size and corners as `primary_button`.

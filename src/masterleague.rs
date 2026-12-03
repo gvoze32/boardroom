@@ -1601,7 +1601,7 @@ impl MasterLeague {
             && req.fee_eur != 0
             && let Some(e) = &self.finance_error
         {
-            return Err(Error::new(format!("{e} Untick \"Pay fee from transfer budget\" to continue.")));
+            return Err(Error::new(format!("{e} The transfer fee can't be applied, so nothing was changed.")));
         }
         let src_roster = self.roster(req.source);
         let dst_roster = self.club_roster(req.dest);
@@ -1698,7 +1698,7 @@ impl MasterLeague {
                     Err(_) if req.wait_for_window && !deals::in_window(today) => {
                         return Err(Error::new(
                             "The transfer window is closed and this save's transfer lists weren't recognised, so the \
-                             signing can't wait for the window. Untick \"Wait for transfer window\" to sign him now.",
+                             signing can't wait for the window. Set Arrival to Next day to sign him now.",
                         ));
                     }
                     Err(_) => {
@@ -1775,7 +1775,7 @@ impl MasterLeague {
         }
         let pay = req.use_transfer_budget && req.fee_eur != 0;
         if pay && let Some(e) = &self.finance_error {
-            return Err(Error::new(format!("{e} Untick \"Pay fee from transfer budget\" to continue.")));
+            return Err(Error::new(format!("{e} The loan fee can't be applied, so nothing was changed.")));
         }
         let fee_units = u32::try_from(eur_to_units(req.fee_eur))
             .ok()

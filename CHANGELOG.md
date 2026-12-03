@@ -2,6 +2,17 @@
 
 Each release on GitHub shows the section for its version.
 
+## v0.4.1
+
+### Changed
+- Transfer and loan fees automatically update your budget. The optional budget toggle has been removed.
+- Arrival timing uses a dropdown. Next day is marked beta, with a warning when selected.
+- Undoing an individual change uses a back arrow instead of an X.
+- The changes list shows a count, has more room and follows the latest change.
+
+### Fixed
+- The check-for-updates icon has a clearer arrow at small sizes.
+
 ## v0.4.0
 
 ### Added

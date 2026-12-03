@@ -459,7 +459,6 @@ pub struct App {
     end_year: u16,
     end_month: u8,
     end_day: u8,
-    use_tb: bool,
     loan: bool,
     loan_end: (u16, u8, u8),
     wait_window: bool,
@@ -541,7 +540,6 @@ impl App {
             end_year: 2029,
             end_month: 6,
             end_day: 30,
-            use_tb: true,
             loan: false,
             loan_end: (2026, 6, 30),
             wait_window: true,
@@ -1163,7 +1161,7 @@ impl App {
         let mut lines = Vec::new();
         if self.is_loan(Some(mode)) {
             let sign = if mode == Mode::In { -1 } else { 1 };
-            if let (true, Some(f)) = (self.use_tb, &fin) {
+            if let Some(f) = &fin {
                 lines.push(format!(
                     "Transfer budget {} → {}",
                     self.to_display(f.transfer_eur),
@@ -1178,7 +1176,7 @@ impl App {
             }
             lines.push("The game stores no wage for a loan, so there is nothing to enter. Loans haven't been tested in the game yet.".into());
         } else if mode == Mode::In {
-            if let (true, Some(f)) = (self.use_tb, &fin) {
+            if let Some(f) = &fin {
                 lines.push(format!("Transfer budget {} → {}", self.to_display(f.transfer_eur), self.to_display(f.transfer_eur - fee)));
             }
             if let Some(f) = &fin {
@@ -1203,12 +1201,12 @@ impl App {
                 Some(c) => lines.push(format!("Contract of {}/yr until {} will be removed.", self.to_display(c.annual_eur() as i64), c.end)),
                 None => lines.push("This player's contract couldn't be found, so the transfer will be cancelled.".into()),
             }
-            if let (true, Some(f)) = (self.use_tb, &fin) {
+            if let Some(f) = &fin {
                 lines.push(format!("Transfer budget {} → {}", self.to_display(f.transfer_eur), self.to_display(f.transfer_eur + fee)));
             }
         }
-        if game.finance_error.is_some() && self.use_tb {
-            lines.push("The budget couldn't be read from this save. Untick \"Pay fee from transfer budget\" to continue.".into());
+        if game.finance_error.is_some() && fee != 0 {
+            lines.push("The budget couldn't be read from this save, so a transfer fee can't be applied.".into());
         }
         lines
     }
@@ -1224,7 +1222,6 @@ impl App {
             return;
         }
         let mut req = TransferRequest {
-            use_transfer_budget: self.use_tb,
             wait_for_window: self.wait_window,
             name: Some(info.name.clone()),
             ..TransferRequest::new(source, dest, player.player_id)
@@ -1274,7 +1271,7 @@ impl App {
             player_id: player.player_id,
             fee_eur: fee,
             loan_end,
-            use_transfer_budget: self.use_tb,
+            use_transfer_budget: true,
             wait_for_window: self.wait_window,
             name: Some(name),
         };
@@ -1705,7 +1702,8 @@ impl App {
         let in_game = self.game.as_ref().map_or(0, |g| g.written_to_game());
         let undoable = !self.live_busy && self.game.as_ref().is_some_and(|g| g.history.len() > in_game);
         ui.horizontal(|ui| {
-            theme::section_title(ui, "Unsaved changes");
+            let count = self.game.as_ref().map_or(0, |g| g.history.len());
+            theme::section_title(ui, &format!("Unsaved changes ({count})"));
             if ui.add_enabled(undoable, egui::Button::new("Undo last change")).clicked() {
                 let game = self.game.as_mut().unwrap();
                 match game.undo() {
@@ -1763,12 +1761,17 @@ impl App {
             });
         });
         let mut cancel = None;
-        egui::ScrollArea::vertical().max_height(70.0).id_salt("ops").show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .max_height(132.0)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .stick_to_bottom(true)
+            .id_salt("ops")
+            .show(ui, |ui| {
             if let Some(g) = &self.game {
                 for (index, op) in g.operations().into_iter().enumerate() {
                     ui.horizontal(|ui| {
                         let removable = !self.live_busy && index >= g.written_to_game();
-                        if ui.add_enabled(removable, theme::remove_button(ui)).on_hover_text("Cancel this change").clicked() {
+                        if ui.add_enabled_ui(removable, theme::undo_change_button).inner.on_hover_text("Undo this change").clicked() {
                             cancel = Some(index);
                         }
                         if index < g.written_to_game() {
@@ -2016,13 +2019,17 @@ impl App {
                 });
                 ui.add_space(12.0);
             }
-            ui.add_enabled_ui(money, |ui| ui.checkbox(&mut self.use_tb, "Pay fee from transfer budget"));
-            ui.add_enabled_ui(loan || incoming, |ui| ui.checkbox(&mut self.wait_window, "Wait for transfer window"))
-                .response
-                .on_hover_text(
-                    "When ticked and the window is closed, the deal waits in your negotiations and the player arrives \
-                     when the next window opens (1 July or 1 January), as in the game. When unticked, he arrives the next day.",
-                );
+            ui.label("Arrival");
+            ui.add_enabled_ui(loan || incoming, |ui| {
+                egui::ComboBox::from_id_salt("transfer_arrival")
+                    .selected_text(if self.wait_window { "Transfer window" } else { "Next day (beta)" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.wait_window, true, "Transfer window");
+                        ui.selectable_value(&mut self.wait_window, false, "Next day (beta)");
+                    })
+                    .response
+                    .on_hover_text("Transfer window waits until 1 July or 1 January if the window is closed. Next day (beta) skips that wait.");
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can = self.busy == 0 && mode.is_some();
                 if ui.add_enabled(can, theme::primary_button(ui, if loan { "Confirm loan" } else { "Confirm transfer" })).clicked() {
@@ -2030,6 +2037,12 @@ impl App {
                 }
             });
         });
+        if (loan || incoming) && !self.wait_window {
+            ui.label(
+                RichText::new("Next day is beta and bypasses the transfer window. Safety across seasons hasn't been verified in-game.")
+                    .color(theme::tone_color(ui, Tone::Warn)),
+            );
+        }
         let info = theme::tone_color(ui, Tone::Info);
         if incoming && !loan {
             ui.label(RichText::new(self.suggestion_text()).color(theme::muted(ui)));
