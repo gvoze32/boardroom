@@ -8,7 +8,10 @@ name: Build & Release
 on:
   push:
     branches: [main]
+    # Docs-only pushes need no build; a release always changes Cargo.toml.
+    paths-ignore: ['**.md', 'LICENSES/**']
   pull_request:
+    paths-ignore: ['**.md', 'LICENSES/**']
   workflow_dispatch:
 
 permissions:
