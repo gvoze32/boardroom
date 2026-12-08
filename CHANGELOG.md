@@ -2,6 +2,13 @@
 
 Each release on GitHub shows the section for its version.
 
+## Unreleased
+
+### Fixed
+- **Check for updates** still works when GitHub limits update checks from your network (the "http status: 403"
+  error). If GitHub refuses, the app reads the latest version from the release page instead, and if that fails
+  too it says so in plain words.
+
 ## v0.4.2
 
 ### Fixed
