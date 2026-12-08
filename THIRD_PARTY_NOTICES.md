@@ -23,9 +23,13 @@
 - **The Gaffer** (RicksTheGaffer): https://github.com/RicksTheGaffer/the-gaffer.
   Its measurements (no code, the repository has no licence) are the source of
   where the running game keeps the Master League in memory (`src/live.rs`),
-  of the release clause field and of each club's squad order. The transfer
+  of the release clause field, of each club's squad order and of the
+  league counters in each club record. Its notes on how
+  the game computes OVR (integer rounding, the cap at 99, stats taken as they
+  are in the career rather than from the database) were checked against
+  `src/rating.rs`; the save-record stat layout was measured here. The transfer
   routines the app calls in the running game were worked out separately from
-  FL_2027.exe. Checked up to release pc513z (2 December 2026).
+  FL_2027.exe. Checked up to release pc515d (7 December 2026).
 - `data/FL2622wc_players.txt` is the ID/name list shipped with
   FL26 Transfer Editor v0.5.1, and `data/FL2710_players.txt` an ID/name list
   for Football Life 2027. Both are embedded in the binary as fallback name

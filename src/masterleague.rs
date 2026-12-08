@@ -2034,8 +2034,9 @@ impl MasterLeague {
     }
 
     /// Turn a played league match of the managed club into a win with this
-    /// score; the league table is recalculated. Scorers, player stats and
-    /// everything else the game did after the match stay as they are.
+    /// score; the league table and both clubs' own counters are recalculated.
+    /// Scorers, player stats and everything else the game did after the match
+    /// stay as they are.
     pub fn set_league_win(&mut self, index: usize, our_goals: u8, their_goals: u8) -> Result<&Operation, Error> {
         let (club, me, league) = self.managed_league()?;
         let f = league
@@ -2053,7 +2054,16 @@ impl MasterLeague {
         if (home, away) == (f.home_goals, f.away_goals) {
             return Err(Error::new("Nothing was changed."));
         }
-        let patches = league.new_score(&self.data, index, home, away)?;
+        let mut patches = league.new_score(&self.data, index, home, away)?;
+        for (reference, old, new, is_away) in [
+            (f.home, (f.home_goals, f.away_goals), (home, away), false),
+            (f.away, (f.away_goals, f.home_goals), (away, home), true),
+        ] {
+            let index = (reference & 0x3FFF) as usize;
+            if index < self.teams.len() && self.club_ref(index) == reference {
+                patches.extend(league.counters_patch(&self.data, Self::base(index), old, new, is_away));
+            }
+        }
         let label = self.league_label(club);
         self.atomic(Redo::LeagueWin { index, our_goals, their_goals }, move |g| {
             for (offset, bytes) in &patches {

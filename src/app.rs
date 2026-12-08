@@ -1503,6 +1503,10 @@ impl App {
     fn rebuild_names(&mut self) {
         let fl27 = self.game.as_ref().is_some_and(|g| g.is_fl27());
         self.catalog = layered_names(fl27, self.game_names.as_ref(), self.edit_names.as_ref().map(|(_, c)| c));
+        if let Some(game) = self.game.as_ref() {
+            // The career's own stats: position, age and OVR as the game shows them now.
+            self.catalog.load_save_records(&game.records);
+        }
         if let Some(game) = self.game.as_mut() {
             game.goalkeepers =
                 self.catalog.players.values().filter(|p| p.position == Some("GK")).map(|p| p.player_id).collect();
@@ -1602,7 +1606,7 @@ impl App {
                         ui.label(
                             RichText::new(
                                 "The folder where the game is installed, the one with the download folder in it. Boardroom \
-                                 reads player names, positions, ages and OVR from it and remembers it for next time.",
+                                 reads player names from it and remembers it for next time.",
                             )
                             .color(muted),
                         );
@@ -1841,7 +1845,7 @@ impl App {
             changed |= ui.add(egui::DragValue::new(&mut self.age.1).range(self.age.0..=AGE_RANGE.1)).changed();
             let filtered = self.position.is_some() || self.ovr != OVR_RANGE || self.age != AGE_RANGE;
             let clear = ui.add_enabled(filtered, egui::Button::new("Clear filters")).on_hover_text(
-                "Position, OVR and age come from the game folder or EDIT file. Players without them are hidden while a filter is on.",
+                "Position, OVR and age come from your save, as they are now in your career. Players without them are hidden while a filter is on.",
             );
             if clear.clicked() {
                 (self.position, self.ovr, self.age) = (None, OVR_RANGE, AGE_RANGE);

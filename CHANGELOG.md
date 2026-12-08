@@ -2,6 +2,21 @@
 
 Each release on GitHub shows the section for its version.
 
+## v0.4.2
+
+### Fixed
+- OVR, position and age now come from your save, so they match the game during your career. Before, they came
+  from the game database and ignored how players grew or declined. A regen still shows the name of the player
+  whose ID he took, because the save holds no names.
+- OVR is rounded the same way the game rounds it, and it never goes above 99.
+- **Make it a win** also updates both clubs' own league counters (points, wins, goals), which the game keeps next to
+  the league table. Before, those kept the old result.
+- **Write into running game** finds the career date in the Football Life 2027 update of 22 November 2026 (bigger
+  database). Before, it could say no Master League was loaded while your career was open.
+- **Write into running game** works when another mod (for example FL Mod Studio) has hooked one of the game's
+  transfer routines; the deal goes through that mod's hook, as the game's own calls do. Before, it said the game
+  version wasn't supported.
+
 ## v0.4.1
 
 ### Changed

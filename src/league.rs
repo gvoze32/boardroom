@@ -22,6 +22,13 @@
 //!   drawn << 20 | away wins << 26`, `goals for | goals against << 12 |
 //!   played << 24`, away goals for.
 //!
+//! * Club counters: each club record (`masterleague::RECORD_SIZE` bytes)
+//!   keeps up to five 20-byte competition blocks from +0x2EC: u16
+//!   competition (low 10 bits; `0xFFFF` = none), u8 points, played, won,
+//!   drawn, lost, away wins, then u32 goals for, against, away goals for. The
+//!   game adds every result there too (1,653 blocks in two FL26 saves, all
+//!   consistent; The Gaffer, pc512p: the game shows these bytes).
+//!
 //! The game ranks the Premier League by points, goal difference and goals
 //! (equal clubs share a position) and Serie A by points only; a table that
 //! follows neither is never changed. A new score changes the two clubs' rows
@@ -55,6 +62,11 @@ const MAX_TEAMS: usize = 48;
 const STANDINGS: usize = 0x318;
 const STANDING_ROW: usize = 20;
 const NO_CLUB: u32 = u32::MAX;
+/// Competition blocks in a club record, see the module notes.
+pub const CLUB_COUNTERS: usize = 0x2EC;
+const COUNTER_BLOCKS: usize = 5;
+const COUNTER_BLOCK: usize = 20;
+const COUNTER_COMPETITION: u16 = 0x3FF;
 pub const MAX_GOALS: u8 = 99;
 
 fn u32_at(d: &[u8], o: usize) -> u32 {
@@ -257,6 +269,33 @@ impl Record {
         Some(())
     }
 
+    /// From a club's competition block (see the module notes).
+    fn from_counters(b: &[u8]) -> Record {
+        Record {
+            points: b[2] as u32,
+            played: b[3] as u32,
+            won: b[4] as u32,
+            drawn: b[5] as u32,
+            lost: b[6] as u32,
+            away_won: b[7] as u32,
+            goals_for: u32_at(b, 8),
+            goals_against: u32_at(b, 12),
+            away_goals_for: u32_at(b, 16),
+        }
+    }
+
+    /// Bytes 2.. of a competition block; `None` when a count is over 255.
+    fn counters(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(COUNTER_BLOCK - 2);
+        for v in [self.points, self.played, self.won, self.drawn, self.lost, self.away_won] {
+            out.push(u8::try_from(v).ok()?);
+        }
+        for v in [self.goals_for, self.goals_against, self.away_goals_for] {
+            out.extend(v.to_le_bytes());
+        }
+        Some(out)
+    }
+
     pub fn goal_difference(&self) -> i64 {
         self.goals_for as i64 - self.goals_against as i64
     }
@@ -393,6 +432,23 @@ impl League {
         r.remove(old.0, old.1, away)?;
         r.add(new.0, new.1, away);
         Some(r)
+    }
+
+    /// The bytes to write in a club record (at `record` in the data block)
+    /// for a new result of one of its league matches: its counters for this
+    /// competition with the old result taken out and the new one put in.
+    /// Nothing when the club has no block for the competition, or when the
+    /// block can't hold the old result (it is left as the game wrote it).
+    pub fn counters_patch(&self, data: &[u8], record: usize, old: (u8, u8), new: (u8, u8), away: bool) -> Option<(usize, Vec<u8>)> {
+        (0..COUNTER_BLOCKS).map(|k| record + CLUB_COUNTERS + k * COUNTER_BLOCK).find_map(|o| {
+            let block = data.get(o..o + COUNTER_BLOCK)?;
+            let competition = u16::from_le_bytes([block[0], block[1]]);
+            if competition == 0xFFFF || competition & COUNTER_COMPETITION != self.table.competition & COUNTER_COMPETITION {
+                return None;
+            }
+            let record = Self::rescored(Record::from_counters(block), old, new, away)?;
+            Some((o + 2, record.counters()?))
+        })
     }
 
     /// The bytes to write for a new score of a played league match: the score

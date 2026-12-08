@@ -26,8 +26,10 @@
 //!   also in the save) holds 1 = renewal requested, 3 = refused (he leaves
 //!   when the contract ends); a renewal sets it back to 0.
 //! * The in-game date is at player table + 0x1642A24 (`u16` year, `u8`
-//!   month, `u8` day); on the start screen it is 65535-00-00. FL Mod Studio
-//!   worlds keep it elsewhere, found by its calendar block.
+//!   month, `u8` day); on the start screen it is 65535-00-00. The FL_2027.exe
+//!   of 22 November 2026 keeps it at + 0x19115EC; the game's code names the
+//!   offset, read first. FL Mod Studio worlds keep it elsewhere, found by its
+//!   calendar block.
 //!
 //! Nothing is written unless every change is found and the game still holds
 //! exactly what the opened save holds there (same date, same old values):
@@ -50,6 +52,13 @@ const OFF_OBJ: u64 = 0x370_5E10;
 const OFF_TABLE: u64 = 0x48;
 /// Player table + OFF_DATE = in-game date.
 const OFF_DATE: u64 = 0x164_2A24;
+/// Where the FL_2027.exe of 22 November 2026 (bigger database) and fl26caps
+/// keep it instead (The Gaffer, pc515a).
+const OFF_DATE_MOVED: u64 = 0x191_15EC;
+/// Instructions in the game's code (RVAs of their 32-bit displacement) that
+/// read the date from the player table; the displacement is its offset there.
+/// Trusted when at least two agree (The Gaffer, pc515a).
+const DATE_CODE_SITES: [u64; 8] = [0xED4E21, 0xFD79F4, 0x126961D, 0x126978A, 0x12AAB1B, 0x12B31C0, 0x12E2D8C, 0x135070F];
 /// Where FL Mod Studio worlds keep the date instead (player table + …).
 const DATE_SCAN: std::ops::Range<u64> = 0x150_0000..0x260_0000;
 /// Searched when `DATE_SCAN` has no single hit: GigaPack's player table
@@ -346,6 +355,17 @@ pub(crate) fn calendar_today(buf: &[u8], i: usize) -> Option<Date> {
     (start <= prev && prev <= today && u32_at(buf, i - 8) < 400 && today.year - start.year <= 1).then_some(today)
 }
 
+/// Date offset the game's own code uses; `None` unless two sites agree.
+fn date_offset_from_code(mem: &dyn Memory) -> Option<u64> {
+    let mut count: HashMap<u32, usize> = HashMap::new();
+    for site in DATE_CODE_SITES {
+        if let Some(v) = read_u32(mem, mem.base() + site).filter(|v| (0x1000..0x4000_0000).contains(v)) {
+            *count.entry(v).or_default() += 1;
+        }
+    }
+    count.into_iter().filter(|&(_, n)| n >= 2).max_by_key(|&(v, n)| (n, v)).map(|(v, _)| v as u64)
+}
+
 fn find_date(mem: &dyn Memory, table: u64) -> Option<u64> {
     find_date_in(mem, table, DATE_SCAN).or_else(|| find_date_in(mem, table, DATE_SCAN_FAR))
 }
@@ -373,11 +393,25 @@ fn career(mem: &dyn Memory, found: &mut Found) -> Result<(u64, Date), Error> {
     if found.process != mem.process_id() || found.table != table {
         *found = Found { process: mem.process_id(), table, ..Found::default() };
     }
-    let raw = read_vec(mem, table + OFF_DATE, 4).ok_or_else(not_in_ml)?;
-    if let Some(date) = date_at(&raw) {
-        return Ok((table, date));
+    // The offset from the game's code first, then the two known layouts.
+    let mut offsets: Vec<u64> = date_offset_from_code(mem).into_iter().collect();
+    for off in [OFF_DATE, OFF_DATE_MOVED] {
+        if !offsets.contains(&off) {
+            offsets.push(off);
+        }
     }
-    if raw == [0xFF, 0xFF, 0, 0] {
+    let mut readable = false;
+    for off in offsets {
+        let Some(raw) = read_vec(mem, table + off, 4) else { continue };
+        readable = true;
+        if let Some(date) = date_at(&raw) {
+            return Ok((table, date));
+        }
+        if raw == [0xFF, 0xFF, 0, 0] {
+            return Err(not_in_ml());
+        }
+    }
+    if !readable {
         return Err(not_in_ml());
     }
     if found.date_offset.is_none() {
@@ -656,11 +690,20 @@ fn hook_state(mem: &dyn Memory) -> Result<HookState, Error> {
     }
     for (rva, sig) in ROUTINES {
         let want = unhex(sig);
-        if read_vec(mem, base + rva, want.len()).as_deref() != Some(&want[..]) {
-            return Err(unsupported());
+        match read_vec(mem, base + rva, want.len()) {
+            Some(got) if got == want || hooked_by_another_mod(&got) => {}
+            _ => return Err(unsupported()),
         }
     }
     Ok(HookState::Ready)
+}
+
+/// A routine that starts with a jump another mod put there (FL Mod Studio
+/// does this): the game calls it through the hook, and so does the stub
+/// (The Gaffer, GafferLive 0.28 / pc514p). `jmp rel32`, `push imm32` (+ ret),
+/// `jmp [rip+x]`, `mov rax / r10 / r11, imm64` (+ jmp).
+fn hooked_by_another_mod(code: &[u8]) -> bool {
+    matches!(code, [0xE9, ..] | [0x68, ..] | [0xFF, 0x25, ..] | [0x48, 0xB8, ..] | [0x49, 0xBA | 0xBB, ..])
 }
 
 /// Put the stub into the game and point the day end at it. -> ctx address.
@@ -1266,6 +1309,40 @@ mod tests {
         ];
         pieces.extend(ROUTINES.iter().map(|(rva, sig)| (BASE + rva, unhex(sig))));
         Game { pieces: std::cell::RefCell::new(pieces) }
+    }
+
+    /// The FL_2027.exe of 22 November 2026: nothing at `OFF_DATE`, the date
+    /// where the game's code says (or at the second known place).
+    fn moved_date(code: Option<u32>, at: u64) -> Game {
+        let g = game();
+        g.pieces.borrow_mut().retain(|(a, _)| *a != TABLE + OFF_DATE);
+        let date = Date::new(2026, 12, 3).unwrap().pack().to_le_bytes().to_vec();
+        g.pieces.borrow_mut().extend([(TABLE + OFF_DATE, vec![0; 4]), (TABLE + at, date)]);
+        if let Some(off) = code {
+            let sites = DATE_CODE_SITES.iter().take(3).map(|s| (BASE + s, off.to_le_bytes().to_vec()));
+            g.pieces.borrow_mut().extend(sites);
+        }
+        g
+    }
+
+    #[test]
+    fn a_routine_hooked_by_another_mod_is_called_through_the_hook() {
+        let g = game();
+        let (rva, _) = ROUTINES[3];
+        g.write(BASE + rva, &[0xFF, 0x25, 0, 0, 0, 0]);
+        assert!(matches!(hook_state(&g), Ok(HookState::Ready)));
+        g.write(BASE + rva, &[0x90, 0x90]);
+        assert!(hook_state(&g).is_err(), "other code is still refused");
+    }
+
+    #[test]
+    fn the_date_is_found_where_the_game_code_puts_it() {
+        let mut found = Found::default();
+        for (code, at) in [(Some(0x1A2_0000u32), 0x1A2_0000u64), (None, OFF_DATE_MOVED), (Some(OFF_DATE_MOVED as u32), OFF_DATE_MOVED)] {
+            let (table, date) = career(&moved_date(code, at), &mut found).unwrap();
+            assert_eq!((table, date), (TABLE, Date::new(2026, 12, 3).unwrap()), "code {code:?}");
+        }
+        assert_eq!(career(&game(), &mut found).unwrap().1, Date::new(2025, 8, 6).unwrap());
     }
 
     fn sale() -> Plan {

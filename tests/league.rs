@@ -57,10 +57,36 @@ fn league_save_from(dir: &TempDir, table: [[u32; 5]; 4], first: u32) -> MasterLe
     for (j, row) in table.iter().enumerate() {
         put_words(&mut data, LEAGUE_AT + 0x318 + 20 * j, row);
     }
+    // Each club's own counters for the league, in its second block (a cup first).
+    for row in &table {
+        let club = CLUBS4.into_iter().find(|&c| team_ref(c) == row[0]).unwrap();
+        let record = boardroom::masterleague::TABLE_START + club * boardroom::masterleague::RECORD_SIZE;
+        let at = record + boardroom::league::CLUB_COUNTERS;
+        data[at..at + 2].copy_from_slice(&0x8003u16.to_le_bytes());
+        data[at + 20..at + 40].copy_from_slice(&counters_of(row));
+        data[at + 40..at + 42].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    }
     let path = write_save(&dir.0.join("ML00000001"), data);
     let mut game = MasterLeague::open(&path).unwrap();
     game.set_managed_team(MANAGED).unwrap();
     game
+}
+
+/// A table row as the club's own competition block.
+fn counters_of(row: &[u32; 5]) -> [u8; 20] {
+    let (a, b) = (row[2], row[3]);
+    let mut out = [0u8; 20];
+    out[..2].copy_from_slice(&(COMPETITION as u16 | 0x4000).to_le_bytes());
+    out[2..8].copy_from_slice(&[a & 0xFF, b >> 24, (a >> 8) & 0x3F, (a >> 20) & 0x3F, (a >> 14) & 0x3F, a >> 26].map(|v| v as u8));
+    for (k, v) in [b & 0xFFF, (b >> 12) & 0xFFF, row[4]].into_iter().enumerate() {
+        out[8 + 4 * k..12 + 4 * k].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn counters(game: &MasterLeague, club: usize) -> [u8; 20] {
+    let at = boardroom::masterleague::TABLE_START + club * boardroom::masterleague::RECORD_SIZE + boardroom::league::CLUB_COUNTERS + 20;
+    game.data[at..at + 20].try_into().unwrap()
 }
 
 fn table(game: &MasterLeague) -> Vec<[u32; 5]> {
@@ -91,6 +117,11 @@ fn away_loss_becomes_a_win_and_the_table_is_recalculated() {
         [team_ref(2), 4, 0x0010_4001, 0x0200_3002, 0],
     ];
     assert_eq!(table(&game), after);
+    // The clubs' own counters follow: A and D changed, B and C untouched.
+    assert_eq!(counters(&game, MANAGED), counters_of(&after[1]));
+    assert_eq!(counters(&game, 3), counters_of(&after[2]));
+    assert_eq!(counters(&game, 1), counters_of(&after[0]));
+    assert_eq!(counters(&game, 2), counters_of(&after[3]));
 
     let (path, _) = game.write(None).unwrap();
     let reopened = {

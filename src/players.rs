@@ -1,9 +1,11 @@
 //! Player names and details for display.
 //!
-//! Master League saves only store player IDs. Names, positions, ages and
-//! overall ratings come from the game database (`Player.bin` inside the CPK
-//! archives), the option file `EDIT00000000` (edited players win) or a plain
-//! ID/name list.
+//! Master League saves store no names: those come from the game database
+//! (`Player.bin` inside the CPK archives), the option file `EDIT00000000`
+//! (edited players win) or a plain ID/name list. Position, age and overall
+//! rating come from the save's own player records when it is open, since
+//! they follow the career (growth, decline, regens); the database values
+//! stand in for players the save has no record of.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -14,8 +16,8 @@ use std::sync::LazyLock;
 use flate2::read::ZlibDecoder;
 use regex::Regex;
 
-use crate::rating::{POSITION_NAMES, decode_edit_player, decode_playerbin_record};
-use crate::{Error, crypto, cpk};
+use crate::rating::{POSITION_NAMES, decode_edit_player, decode_playerbin_record, decode_save_record, save_record_age};
+use crate::{Error, cpk, crypto, playerdb};
 
 const PLAYERBIN_RECORD_SIZE: usize = 312;
 const PLAYERBIN_ID_OFFSET: usize = 0x08;
@@ -215,6 +217,33 @@ impl PlayerCatalog {
         }
         self.sources.push(name);
         Ok(count)
+    }
+
+    /// Current position, age and OVR from a save's decompressed player
+    /// records (`MasterLeague::records`), over whatever is loaded already.
+    /// Names stay as they are. Returns the number of players read.
+    pub fn load_save_records(&mut self, records: &[u8]) -> usize {
+        let mut count = 0;
+        for record in records.chunks_exact(playerdb::RECORD) {
+            let pid = u32_at(record, playerdb::R_PLAYER);
+            if pid == 0 {
+                continue;
+            }
+            let Some(abilities) = decode_save_record(record) else { continue };
+            let name = if self.players.contains_key(&pid) { String::new() } else { format!("ID {pid}") };
+            self.add(PlayerInfo {
+                player_id: pid,
+                name,
+                position: Some(POSITION_NAMES[abilities.registered_position]),
+                age: save_record_age(record),
+                overall: Some(abilities.overall()),
+            });
+            count += 1;
+        }
+        if count > 0 {
+            self.sources.push("save".to_string());
+        }
+        count
     }
 
     /// Read `id,name` / `name,id` CSV or `id - name` text lists.
