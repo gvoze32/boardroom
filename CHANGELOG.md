@@ -14,6 +14,9 @@ Each release on GitHub shows the section for its version.
 - When an agreed transfer or loan can't be written, the message says which of the game's lists caused it. A full
   list now says it is full and that you should play on in the game until it has room again. An entry Boardroom doesn't
   recognise is named with its row and its bytes, so a report can be checked without the save.
+- **Check for updates** still works when GitHub limits update checks from your network (the "http status: 403"
+  error). If GitHub refuses, the app reads the latest version from the release page instead, and if that fails
+  too it says so in plain words.
 
 ## v0.4.2
 
