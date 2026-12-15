@@ -29,7 +29,8 @@
   are in the career rather than from the database) were checked against
   `src/rating.rs`; the save-record stat layout was measured here. The transfer
   routines the app calls in the running game were worked out separately from
-  FL_2027.exe. Checked up to release pc515d (7 December 2026).
+  FL_2027.exe. Its note that the game gives a retired player's ID to a new youth
+  player is behind the regen check in `src/players.rs`. Checked up to release pc515x (15 December 2026).
 - `data/FL2622wc_players.txt` is the ID/name list shipped with
   FL26 Transfer Editor v0.5.1, and `data/FL2710_players.txt` an ID/name list
   for Football Life 2027. Both are embedded in the binary as fallback name

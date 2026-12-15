@@ -309,6 +309,43 @@ fn loan_in_is_an_agreed_offer_without_contract_or_pending_arrival() {
 }
 
 #[test]
+fn a_full_deal_list_is_reported_as_full() {
+    let mut data = build_data(false);
+    for k in 0..100 {
+        put_words(&mut data, deals::SEASON_DEALS + k * deals::DEAL_ENTRY, &[k as u32, 200_000 + k as u32, 0, 0, 0, 0, 0, 0, 100, 1, 0, 0, 0xFFFF]);
+    }
+    let mut game = open_with(&TempDir::new("loan-full"), data);
+    let original = game.data.clone();
+    let err = game.loan(loan(7, false, club_player(7, 2).player_id, 0, date(2025, 12, 31))).unwrap_err().to_string();
+    assert!(err.contains("season deals list is full"), "{err}");
+    assert_eq!(game.data, original);
+}
+
+#[test]
+fn an_unknown_deal_row_is_named_with_its_bytes() {
+    let mut data = build_data(false);
+    put_words(&mut data, deals::SEASON_DEALS + deals::DEAL_ENTRY, &[1, 2, 3]);
+    let mut game = open_with(&TempDir::new("loan-unknown-row"), data);
+    let original = game.data.clone();
+    let err = game.loan(loan(7, false, club_player(7, 2).player_id, 0, date(2025, 12, 31))).unwrap_err().to_string();
+    assert!(err.contains("(season deals, row 1: 01000000 02000000 03000000"), "{err}");
+    assert_eq!(game.data, original);
+}
+
+#[test]
+fn only_a_signing_needs_the_pending_arrivals_list() {
+    let mut data = build_data(false);
+    put_words(&mut data, deals::PENDING_ARRIVALS, &[5, 0, 7]);
+    let mut game = open_with(&TempDir::new("pending-unknown"), data);
+    let original = game.data.clone();
+    let err = game.transfer(incoming(7, club_player(7, 4).player_id, 0, 250_000, date(2027, 6, 30))).unwrap_err().to_string();
+    assert!(err.contains("(pending arrivals, row 0: 05000000 00000000 07000000)"), "{err}");
+    assert_eq!(game.data, original);
+    game.loan(loan(7, false, club_player(7, 2).player_id, 0, date(2025, 12, 31))).unwrap();
+    assert_eq!(wordsn::<3>(&game.data, deals::PENDING_ARRIVALS), [5, 0, 7], "a loan leaves the list alone");
+}
+
+#[test]
 fn loan_out_credits_the_fee_keeps_the_contract_and_blocks_a_sale() {
     let dir = TempDir::new("loan-out");
     let mut game = open(&dir);

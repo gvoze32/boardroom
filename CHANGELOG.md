@@ -2,6 +2,19 @@
 
 Each release on GitHub shows the section for its version.
 
+## v0.4.3
+
+### Fixed
+- A regen who took the ID of a retired player no longer shows that player's name. The save stores no names, so
+  he shows as "Youth player" with his ID, and with his own age, OVR and position. Boardroom spots him because he
+  is 21 or younger in the save and at least three years younger than the database player with that ID.
+- A player's age comes from the save even when his stats in the save can't be read.
+- Agreeing a loan no longer needs the game's list of incoming signings, which a loan doesn't use. A save where
+  that list holds something Boardroom doesn't recognise can agree loans again.
+- When an agreed transfer or loan can't be written, the message says which of the game's lists caused it. A full
+  list now says it is full and that you should play on in the game until it has room again. An entry Boardroom doesn't
+  recognise is named with its row and its bytes, so a report can be checked without the save.
+
 ## v0.4.2
 
 ### Fixed

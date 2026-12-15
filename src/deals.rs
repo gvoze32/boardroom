@@ -31,7 +31,7 @@
 //! every step) uses the same tables with these differences: no contract row
 //! and no contract index (the player keeps his contract with his club), offer
 //! word 12 holds the loan end date, the agreed-deals entry is `(offer id,
-//! 0xFFFF, 0xFFFF)`, no pending arrival, season-deal type 2, only the offer
+//! 0xFFFF, 0xFFFF)`, no pending arrival (so the list isn't needed), season-deal type 2, only the offer
 //! block of the timeline, and for a loan-out the fee is income (positive
 //! season-deal fee) with news type `0x6F`. The game moves the player on the
 //! arrival date and writes the parent club and loan end into his record then.
@@ -151,17 +151,33 @@ fn is_offer(w: &[u32; 15]) -> bool {
     w[0] & 0xFFFF < 2000 && w[1] != 0xFFFF_FFFF && w[7] != 0xFFFF_FFFF && w[9] != 0
 }
 
-/// Index of the first free entry among `max` entries classified by `entry`;
-/// `None` if an entry is neither free nor a valid used one, or none is free.
-fn first_free(max: usize, entry: impl Fn(usize) -> Option<Entry>) -> Option<usize> {
+/// Index of the first free entry among `max` entries classified by `entry`
+/// (`None` = past the end of the data).
+fn first_free(max: usize, entry: impl Fn(usize) -> Option<Entry>) -> Result<usize, Scan> {
     for i in 0..max {
-        match entry(i)? {
-            Entry::Free => return Some(i),
-            Entry::Used => {}
-            Entry::Unknown => return None,
+        match entry(i) {
+            Some(Entry::Free) => return Ok(i),
+            Some(Entry::Used) => {}
+            Some(Entry::Unknown) | None => return Err(Scan::Unknown(i)),
         }
     }
-    None
+    Err(Scan::Full)
+}
+
+/// Why a list has no entry to write to.
+enum Scan {
+    /// Every entry is in use.
+    Full,
+    /// Entry `n` is neither free nor one the game is known to write.
+    Unknown(usize),
+}
+
+/// Up to 32 bytes at `off` in hex, four per group, for an error report.
+fn hex(data: &[u8], off: usize, len: usize) -> String {
+    match data.get(off..off.saturating_add(len.min(32))) {
+        Some(bytes) => bytes.chunks(4).map(|c| c.iter().map(|b| format!("{b:02X}")).collect::<String>()).collect::<Vec<_>>().join(" "),
+        None => "past the end of the save".into(),
+    }
 }
 
 enum Entry {
@@ -207,7 +223,9 @@ pub struct DealTables {
     offer_count: usize,
     agreed_free: usize,
     pending: usize,
-    pending_free: usize,
+    /// First free pending arrival; only a signing writes one, so a loan
+    /// doesn't need the list.
+    pending_free: Result<usize, Error>,
     season_deals: usize,
     deal_free: usize,
     /// Offset of the first free timeline slot.
@@ -222,13 +240,28 @@ pub struct DealTables {
 impl DealTables {
     /// The tables, checked; `layout` = where this save keeps the fixed-offset ones (`None` = unknown).
     pub fn locate(data: &[u8], table: &ContractTable, layout: Option<Layout>) -> Result<DealTables, Error> {
-        let unknown = || Error::new("This save's transfer lists don't match the known layout, so an agreed deal can't be written.");
-        let layout = layout.ok_or_else(unknown)?;
+        let unknown = |what: &str| {
+            Error::new(format!(
+                "This save's transfer lists don't match the known layout ({what}), so an agreed deal can't be written."
+            ))
+        };
+        // A list with no entry to write to: full, or holding a row the game is
+        // not known to write (named with its bytes, so a report can be checked).
+        let failed = |what: &'static str, base: usize, size: usize| {
+            move |scan: Scan| match scan {
+                Scan::Full => Error::new(format!(
+                    "The game's {what} list is full, so an agreed deal can't be written. Play on in the game until \
+                     it has room again (deals waiting there complete, or a new season starts), then try again."
+                )),
+                Scan::Unknown(i) => unknown(&format!("{what}, row {i}: {}", hex(data, base + i * size, size))),
+            }
+        };
+        let layout = layout.ok_or_else(|| unknown("table positions"))?;
         let (pending, season_deals, news) =
             (layout.upper(PENDING_ARRIVALS), layout.upper(SEASON_DEALS), layout.middle(NEWS));
-        let header = table.first.checked_sub(RECORD).and_then(|o| words(data, o)).ok_or_else(unknown)?;
+        let header = table.first.checked_sub(RECORD).and_then(|o| words(data, o)).ok_or_else(|| unknown("header"))?;
         if header[8] != HEADER_MAGIC || header[9..12] != [0, 0, 0] {
-            return Err(unknown());
+            return Err(unknown("header"));
         }
         let offers = table.first + OFFERS_OFFSET;
         let offer_count = first_free(MAX_OFFERS, |i| {
@@ -241,7 +274,7 @@ impl DealTables {
                 Entry::Unknown
             })
         })
-        .ok_or_else(unknown)?;
+        .map_err(failed("offers", offers, OFFER_RECORD))?;
         let agreed_free = first_free(MAX_AGREED, |i| {
             let [id, index, _] = u16s::<3>(data, table.first + AGREED_OFFSET + i * AGREED_ENTRY)?;
             Some(match (id, index) {
@@ -251,7 +284,7 @@ impl DealTables {
                 _ => Entry::Unknown,
             })
         })
-        .ok_or_else(unknown)?;
+        .map_err(failed("agreed deals", table.first + AGREED_OFFSET, AGREED_ENTRY))?;
         let pending_free = first_free(MAX_PENDING, |i| {
             let [iid, pid, salary] = u32s::<3>(data, pending + i * PENDING_ENTRY)?;
             Some(match (iid, pid, salary) {
@@ -260,7 +293,7 @@ impl DealTables {
                 _ => Entry::Unknown,
             })
         })
-        .ok_or_else(unknown)?;
+        .map_err(failed("pending arrivals", pending, PENDING_ENTRY));
         let deal_free = first_free(MAX_DEALS, |i| {
             let w = u32s::<13>(data, season_deals + i * DEAL_ENTRY)?;
             Some(if w[0] == 0xFFFF && w[1..12].iter().all(|&x| x == 0) && w[12] == 0xFFFF {
@@ -271,7 +304,7 @@ impl DealTables {
                 Entry::Unknown
             })
         })
-        .ok_or_else(unknown)?;
+        .map_err(failed("season deals", season_deals, DEAL_ENTRY))?;
         let timeline = table.first + TIMELINE_OFFSET;
         let block_state = |block: usize| -> Option<Entry> {
             let [owner, filler] = u16s::<2>(data, block)?;
@@ -296,17 +329,18 @@ impl DealTables {
                 _ => Some(Entry::Used),
             }
         })
-        .ok_or_else(unknown)?;
+        .map_err(failed("negotiation timeline", timeline, TIMELINE_SLOT))?;
         let timeline_free = timeline + timeline_slot * TIMELINE_SLOT;
         let mut news_free = None;
         let mut news_events = Vec::new();
         for i in 0..MAX_NEWS {
-            let w = u32s::<14>(data, news + i * NEWS_ROW).ok_or_else(unknown)?;
+            let row = || unknown(&format!("news, row {i}: {}", hex(data, news + i * NEWS_ROW, NEWS_ROW)));
+            let w = u32s::<14>(data, news + i * NEWS_ROW).ok_or_else(row)?;
             if w == BLANK_NEWS {
                 news_free = Some(i);
                 break;
             }
-            let date = (w[0] & 0xFF != 0xFF).then(|| Date::unpack(w[13])).flatten().ok_or_else(unknown)?;
+            let date = (w[0] & 0xFF != 0xFF).then(|| Date::unpack(w[13])).flatten().ok_or_else(row)?;
             if w[0] == NEWS_GAME_EVENT {
                 news_events.push((i, date));
             }
@@ -479,7 +513,8 @@ impl DealTables {
         };
         let pair: Vec<u8> = pair.iter().flat_map(|v| v.to_le_bytes()).collect();
         patches.push((table.first + AGREED_OFFSET + self.agreed_free * AGREED_ENTRY, pair));
-        patches.push((self.pending + self.pending_free * PENDING_ENTRY, encode([p.internal_id, p.player_id, deal.salary_units])));
+        let pending_free = self.pending_free.clone()?;
+        patches.push((self.pending + pending_free * PENDING_ENTRY, encode([p.internal_id, p.player_id, deal.salary_units])));
         let mut news = BLANK_NEWS;
         news[0] = NEWS_DEAL_AGREED;
         news[1] = p.internal_id;
