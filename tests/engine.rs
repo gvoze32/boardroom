@@ -1142,6 +1142,65 @@ fn mod_studio_layout_is_measured_and_every_moved_table_follows_it() {
     assert_eq!(listed, (0..SQUAD).rev().filter(|&j| j != 2).map(|j| club_player(MANAGED, j).player_id).collect::<Vec<_>>());
 }
 
+/// A "My Team" entry `season` seasons after the first, holding `count` of
+/// `club`'s players, with words the game writes later in a career (seen in an
+/// FL26 second season and an FL27 GigaPack one).
+fn my_team_entry(data: &mut [u8], layout: ml::Layout, season: usize, club: usize, count: usize) {
+    let at = layout.middle(ml::MY_TEAM_CLUB) + season * ml::MY_TEAM_SEASON;
+    let year = 2025 + season as u16;
+    let start = if season == 0 { date(year, 8, 1) } else { date(year, 7, 1) };
+    put_words(data, at - 8, &[start.pack(), date(year + 1, 6, 30).pack(), team_ref(club)]);
+    for k in 0..64 {
+        let p = club_player(club, k.min(SQUAD - 1));
+        let (x, flag) = match k {
+            2 => (0x001D_02DC, 0xC1),
+            3 => (0x001D_01CA, 0x10C0),
+            4 => (0, 0x1000),
+            5 => (0x001D_01BD, 0x1A20),
+            _ => (0, 0xC0),
+        };
+        let row = if k < count { [p.internal_id, p.player_id, x, flag] } else { [0xFFFF, 0, 0, 0xC7] };
+        put_words(data, at + (ml::MY_TEAM - ml::MY_TEAM_CLUB) + k * ml::MY_TEAM_ROW, &row);
+    }
+}
+
+#[test]
+fn grown_save_is_measured_by_its_first_season() {
+    let layout = ml::Layout { team_cap: 800, middle_shift: 0x8000 };
+    // Third season at the same club, then one after two seasons at club 9.
+    for (name, earlier) in [("seasons", MANAGED), ("new-club", 9)] {
+        let mut data = build_data_in(false, &player_records(), layout);
+        my_team_entry(&mut data, layout, 0, earlier, SQUAD);
+        my_team_entry(&mut data, layout, 1, earlier, 4);
+        my_team_entry(&mut data, layout, 2, MANAGED, SQUAD);
+        let mut game = open_with(&TempDir::new(name), data.clone());
+        assert_eq!(game.layout, Some(layout), "{name}");
+        assert_eq!(game.finances().unwrap().transfer_eur, 50_000_000);
+        assert_eq!(game.manager_name().unwrap(), "Test Manager", "the current club's manager");
+        game.loan(loan(7, false, club_player(7, 2).player_id, 1_000_000, date(2025, 12, 31))).unwrap();
+        // A sale leaves the past seasons' lists alone.
+        let sold = club_player(MANAGED, 1);
+        game.transfer(TransferRequest::new(Source::Club(MANAGED), 7, sold.player_id)).unwrap();
+        let entry = |d: &[u8], n: usize| d[layout.middle(ml::MY_TEAM_CLUB) + n * ml::MY_TEAM_SEASON - 8..][..ml::MY_TEAM_SEASON].to_vec();
+        assert_eq!((entry(&game.data, 0), entry(&game.data, 1)), (entry(&data, 0), entry(&data, 1)), "{name}");
+        let row = |k: usize| wordsn::<4>(&game.data, layout.middle(ml::MY_TEAM) + 2 * ml::MY_TEAM_SEASON + k * ml::MY_TEAM_ROW);
+        assert_eq!(row(1), [club_player(MANAGED, 2).internal_id, club_player(MANAGED, 2).player_id, 0x001D_02DC, 0xC1]);
+        assert_eq!(row(SQUAD - 1), [0xFFFF, 0, 0, 0xC7]);
+    }
+}
+
+#[test]
+fn grown_save_whose_first_season_cant_be_told_stays_locked() {
+    let layout = ml::Layout { team_cap: 800, middle_shift: 0x8000 };
+    let mut data = build_data_in(false, &player_records(), layout);
+    my_team_entry(&mut data, layout, 2, MANAGED, SQUAD);
+    // An empty entry before it, and no season in the first.
+    let first = layout.middle(ml::MY_TEAM_CLUB);
+    put_words(&mut data, first - 8, &[0xFFFF, 0xFFFF, 0xFFFF_FFFF]);
+    put_words(&mut data, first + ml::MY_TEAM_SEASON - 8, &[0xFFFF, 0xFFFF, 0xFFFF_FFFF]);
+    assert_eq!(open_with(&TempDir::new("no-first"), data).layout, None);
+}
+
 #[test]
 fn grown_save_without_my_team_locks_the_moved_tables() {
     // The shift can't be measured: nothing at a guessed offset is read or written.
