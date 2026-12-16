@@ -31,11 +31,6 @@ const EDIT_NAME_OFFSET: usize = 0x36;
 const EDIT_AGE_FIELD: usize = 0x20; // u16, bits 7..12, real age
 const EDIT_DATA_SIZE: usize = 10_995_800;
 const NAME_SIZE: usize = 61;
-/// A regen joins at 16 and ages a year per season; older players aren't checked.
-const REGEN_MAX_AGE: u32 = 21;
-/// Years the save's age must be below the loaded one: another database
-/// version can differ by a year or two.
-const REGEN_AGE_GAP: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlayerInfo {
@@ -226,8 +221,7 @@ impl PlayerCatalog {
 
     /// Current position, age and OVR from a save's decompressed player
     /// records (`MasterLeague::records`), over whatever is loaded already.
-    /// Names stay as they are, except for a regen that took a retired
-    /// player's ID. Returns the number of players read.
+    /// Names stay as they are. Returns the number of players read.
     pub fn load_save_records(&mut self, records: &[u8]) -> usize {
         let mut count = 0;
         for record in records.chunks_exact(playerdb::RECORD) {
@@ -241,20 +235,10 @@ impl PlayerCatalog {
             if age.is_none() && abilities.is_none() {
                 continue;
             }
-            // In later seasons the game gives the ID of a retired player to a
-            // new youth player, so the loaded name is someone else's. Nobody
-            // gets younger: a young player well below the loaded age tells
-            // (a 16-year-old on the ID of a 30-year-old, in a second season).
-            let known = self.players.get(&pid);
-            let reused = matches!((age, known.and_then(|p| p.age)),
-                (Some(now), Some(then)) if now <= REGEN_MAX_AGE && now + REGEN_AGE_GAP <= then);
-            let name = if reused {
-                format!("Youth player (ID {pid})")
-            } else if known.is_some() {
-                String::new()
-            } else {
-                format!("ID {pid}")
-            };
+            // A regen takes the ID of a retired player, and the game shows him
+            // under that player's name unless a mod renames regens, so the
+            // loaded name stays.
+            let name = if self.players.contains_key(&pid) { String::new() } else { format!("ID {pid}") };
             self.add(PlayerInfo {
                 player_id: pid,
                 name,
@@ -394,23 +378,11 @@ mod tests {
     }
 
     #[test]
-    fn regen_with_a_retired_players_id_is_not_named_after_him() {
+    fn a_regen_keeps_the_name_with_his_own_age_and_stats() {
         let mut c = known(9, "Retired Star", 36);
         c.load_save_records(&record(9, 16, 12));
         let p = c.get(9);
-        assert_eq!((p.name.as_str(), p.age), ("Youth player (ID 9)", Some(16)));
+        assert_eq!((p.name.as_str(), p.age), ("Retired Star", Some(16)));
         assert!(p.overall.is_some());
-    }
-
-    #[test]
-    fn a_small_gap_or_an_older_player_keeps_the_name() {
-        // Another database version: two years apart.
-        let mut c = known(11, "Same Player", 22);
-        c.load_save_records(&record(11, 20, 12));
-        assert_eq!(c.get(11).name, "Same Player");
-        // Past the age of a regen.
-        let mut c = known(12, "Veteran", 35);
-        c.load_save_records(&record(12, 24, 12));
-        assert_eq!(c.get(12).name, "Veteran");
     }
 }

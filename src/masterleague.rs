@@ -31,8 +31,13 @@
 //!   order as "---" in the Squad List. The record moves with the coach, so a
 //!   club's is the one its handle names (measured by The Gaffer, pc513v).
 //! * "My Team" list of the managed club at 0xB7F8BC: 16-byte rows
-//!   `(internal id, player id, 0, flag)`, flag 0xC0 in the squad, 0xC1 just
-//!   arrived, 0xC2 on loan, 0xC7 free; club reference at 0xB7F804.
+//!   `(internal id, player id, x, flag)`, flag 0xC0 in the squad, 0xC1 just
+//!   arrived, 0xC2 on loan, 0xC3 left; free rows are `(0xFFFF, 0, 0, 0xC7)`.
+//!   Later in a career x can hold a value (`0x001D01CA`) and the flag others
+//!   (0x10C0, 0x1000, 0x1A20). Club reference at 0xB7F804, the season's first
+//!   and last day in the 8 bytes before it. This is the career's first
+//!   season: every later one adds an entry 2,020 bytes on, with the club
+//!   managed then, and the last one is current (an FL26 second season).
 //! * Player records: `playerdb`. Moves the editor makes itself (sales, moves
 //!   between other clubs, releases, signings that join right away) and
 //!   renewals update them like the game does.
@@ -104,6 +109,8 @@ const CLUB_BUDGET: usize = 0x644;
 pub const MY_TEAM_CLUB: usize = 0xB7_F804;
 pub const MY_TEAM: usize = 0xB7_F8BC;
 pub const MY_TEAM_ROW: usize = 16;
+/// Distance between the "My Team" entries of two seasons.
+pub const MY_TEAM_SEASON: usize = 2020;
 const MY_TEAM_ROWS: usize = 64;
 const MY_TEAM_FREE: u32 = 0xC7;
 /// The managed club's registration table (after the side array): 368-byte
@@ -575,27 +582,71 @@ impl MasterLeague {
                     && name_field_ok(&self.data[o + COACH_NAME..o + COACH_NAME + MANAGER_NAME_SIZE])
             })
         })?;
-        // "My Team" gives the middle shift; it lies before the player records.
+        // The first season's "My Team" entry gives the middle shift; it lies
+        // before the player records. Each season's entry that still matches
+        // the squad must lead back to the same one.
         let end = self.players.as_ref().map_or(self.data.len(), PlayerDb::start);
         let mut found = None;
         for at in (MY_TEAM_CLUB..end.saturating_sub(MY_TEAM - MY_TEAM_CLUB + MY_TEAM_ROWS * MY_TEAM_ROW)).step_by(4) {
-            if self.is_my_team(at) && found.replace(at - MY_TEAM_CLUB).is_some() {
-                return None;
+            if self.is_my_team(at) {
+                let first = self.first_my_team_season(at)?;
+                if found.replace(first).is_some_and(|f| f != first) {
+                    return None;
+                }
             }
         }
         match found {
-            Some(middle_shift) => Some(Layout { team_cap, middle_shift }),
+            Some(first) => Some(Layout { team_cap, middle_shift: first.checked_sub(MY_TEAM_CLUB)? }),
             // No list to measure by: only a save without grown arrays is known.
             None => (team_cap == PLAIN_TEAMS).then_some(Layout::PLAIN),
         }
     }
 
-    /// A "My Team" list at `at`: a club's reference, then 64 rows
-    /// `(internal id, player id, 0, 0xC0…0xC7)` holding some of that club's squad.
-    fn is_my_team(&self, at: usize) -> bool {
+    /// First and last day of the season whose "My Team" entry has its club
+    /// reference at `at`; `None` when there is no such entry.
+    fn my_team_season(&self, at: usize) -> Option<(Date, Date)> {
+        if at < 8 || at + 4 > self.data.len() {
+            return None;
+        }
         let club_ref = u32_at(&self.data, at);
         let club = (club_ref & 0x3FFF) as usize;
-        if club >= self.teams.len() || self.club_ref(club) != club_ref {
+        let (start, end) = (Date::unpack(u32_at(&self.data, at - 8))?, Date::unpack(u32_at(&self.data, at - 4))?);
+        (club < self.teams.len() && self.club_ref(club) == club_ref && (1..=370).contains(&(end.day_number() - start.day_number())))
+            .then_some((start, end))
+    }
+
+    /// The career's first "My Team" entry, going back from the one at `at`.
+    /// `None` when an empty entry comes before: where the list starts can't be told then.
+    fn first_my_team_season(&self, mut at: usize) -> Option<usize> {
+        while let Some(before) = at.checked_sub(MY_TEAM_SEASON).filter(|&b| b >= 8) {
+            let follows = |(_, end): (Date, Date)| self.my_team_season(at).is_some_and(|(start, _)| end < start);
+            if !self.my_team_season(before).is_some_and(follows) {
+                let empty = [before - 8, before - 4].iter().all(|&o| u32_at(&self.data, o) == 0xFFFF);
+                return (!empty).then_some(at);
+            }
+            at = before;
+        }
+        Some(at)
+    }
+
+    /// The current season's "My Team" entry (its club reference): the last one.
+    fn current_my_team(&self) -> Option<usize> {
+        let mut at = self.layout?.middle(MY_TEAM_CLUB);
+        while let (Some((_, end)), Some((start, _))) = (self.my_team_season(at), self.my_team_season(at + MY_TEAM_SEASON)) {
+            if start <= end {
+                break;
+            }
+            at += MY_TEAM_SEASON;
+        }
+        Some(at)
+    }
+
+    /// A season's "My Team" entry at `at`: its dates and club, then 64 rows:
+    /// players, at least half of that club's squad among them, followed by
+    /// free rows. The squad tells the list apart, not the rows' last two
+    /// words: the game puts more in them as a career goes on.
+    fn is_my_team(&self, at: usize) -> bool {
+        if self.my_team_season(at).is_none() {
             return false;
         }
         let rows: Vec<[u32; 4]> = (0..MY_TEAM_ROWS)
@@ -604,11 +655,14 @@ impl MasterLeague {
                 core::array::from_fn(|w| u32_at(&self.data, o + 4 * w))
             })
             .collect();
-        if rows.iter().any(|r| r[2] != 0 || !(0xC0..=MY_TEAM_FREE).contains(&r[3])) {
+        let used = rows.iter().take_while(|r| r[3] & 0xFF != MY_TEAM_FREE).count();
+        let player = |r: &[u32; 4]| !matches!(r[1], 0 | 0xFFFF | 0x8000_0000..) && r[3] < 0x1_0000;
+        if !rows[..used].iter().all(player) || rows[used..].iter().any(|r| *r != [0xFFFF, 0, 0, MY_TEAM_FREE]) {
             return false;
         }
-        let squad = self.club_roster(club);
-        rows.iter().any(|r| r[3] != MY_TEAM_FREE && squad.contains(&Player { internal_id: r[0], player_id: r[1] }))
+        let squad = self.club_roster((u32_at(&self.data, at) & 0x3FFF) as usize);
+        let listed = squad.iter().filter(|p| rows[..used].iter().any(|r| r[0] == p.internal_id && r[1] == p.player_id)).count();
+        listed > 0 && listed * 2 >= squad.len()
     }
 
     /// Finance block offset for this game, verified structurally; error text when untrusted.
@@ -632,7 +686,7 @@ impl MasterLeague {
         let not_found = || "Couldn't find the manager name in this save, so it can't be edited.".to_string();
         let layout = self.layout.ok_or_else(not_found)?;
         let d = &self.data;
-        let my_team_club = layout.middle(MY_TEAM_CLUB);
+        let my_team_club = self.current_my_team().ok_or_else(not_found)?;
         if d.len() < my_team_club + 4 {
             return Err(not_found());
         }
@@ -1349,8 +1403,8 @@ impl MasterLeague {
     /// rows move up), as the list holds exactly the squad plus loans. Lists
     /// of another club, or without the player, are left alone.
     fn drop_from_my_team(&mut self, club: usize, player: &Player) {
-        let Some(layout) = self.layout else { return };
-        let (club_at, first) = (layout.middle(MY_TEAM_CLUB), layout.middle(MY_TEAM));
+        let Some(club_at) = self.current_my_team() else { return };
+        let first = club_at + (MY_TEAM - MY_TEAM_CLUB);
         let Some(end) = first.checked_add(MY_TEAM_ROWS * MY_TEAM_ROW).filter(|e| *e <= self.data.len()) else { return };
         if u32_at(&self.data, club_at) != u32_at(&self.data, Self::base(club)) {
             return;

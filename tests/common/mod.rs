@@ -292,7 +292,8 @@ pub fn build_data_in(localized: bool, records: &[u8], layout: ml::Layout) -> Vec
     }
     put_words(&mut data, ml::TABLE_START + MANAGED * ml::RECORD_SIZE + ml::TEAM_COACH, &[MANAGER_COACH as u32, MANAGER_ID]);
 
-    // "My Team": the managed squad in its own order (reversed), then free rows.
+    // "My Team": the season, then the managed squad in its own order (reversed), then free rows.
+    put_words(&mut data, layout.middle(ml::MY_TEAM_CLUB) - 8, &[date(2025, 8, 1).pack(), date(2026, 6, 30).pack()]);
     put_words(&mut data, layout.middle(ml::MY_TEAM_CLUB), &[team_ref(MANAGED)]);
     for k in 0..64 {
         let row = match SQUAD.checked_sub(k + 1) {

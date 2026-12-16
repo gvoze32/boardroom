@@ -2,6 +2,17 @@
 
 Each release on GitHub shows the section for its version.
 
+## v0.4.4
+
+### Fixed
+- Loans, transfers and the budget work in GigaPack-size careers after the first season. Before, Boardroom could
+  look for the game's lists in the wrong place from the second season on: deals stopped with "This save's transfer
+  lists don't match the known layout", and the budget couldn't be found.
+- From the second season on, selling or releasing a player takes him off this season's "My Team" list. Before, he was
+  taken off the first season's. After a change of club, the manager name is the current club's manager.
+- A regen again shows the name of the player whose ID he took, as the game does. v0.4.3 showed "Youth player".
+  With a mod that gives regens random names, the name in the game can differ.
+
 ## v0.4.3
 
 ### Fixed
