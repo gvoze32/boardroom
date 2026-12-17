@@ -2,6 +2,12 @@
 
 Each release on GitHub shows the section for its version.
 
+## v0.4.5
+
+### Fixed
+- The budget, manager name, loans and transfers work in GigaPack-size careers where you changed clubs during a season.
+  v0.4.4 fixed such careers only when the seasons followed each other without overlapping.
+
 ## v0.4.4
 
 ### Fixed
