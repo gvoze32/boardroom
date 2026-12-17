@@ -619,7 +619,9 @@ impl MasterLeague {
     /// `None` when an empty entry comes before: where the list starts can't be told then.
     fn first_my_team_season(&self, mut at: usize) -> Option<usize> {
         while let Some(before) = at.checked_sub(MY_TEAM_SEASON).filter(|&b| b >= 8) {
-            let follows = |(_, end): (Date, Date)| self.my_team_season(at).is_some_and(|(start, _)| end < start);
+            // By their first days: after a change of club during a season, the
+            // old club's entry still runs to the end of that season.
+            let follows = |(earlier, _): (Date, Date)| self.my_team_season(at).is_some_and(|(start, _)| earlier <= start);
             if !self.my_team_season(before).is_some_and(follows) {
                 let empty = [before - 8, before - 4].iter().all(|&o| u32_at(&self.data, o) == 0xFFFF);
                 return (!empty).then_some(at);
@@ -632,8 +634,8 @@ impl MasterLeague {
     /// The current season's "My Team" entry (its club reference): the last one.
     fn current_my_team(&self) -> Option<usize> {
         let mut at = self.layout?.middle(MY_TEAM_CLUB);
-        while let (Some((_, end)), Some((start, _))) = (self.my_team_season(at), self.my_team_season(at + MY_TEAM_SEASON)) {
-            if start <= end {
+        while let (Some((start, _)), Some((next, _))) = (self.my_team_season(at), self.my_team_season(at + MY_TEAM_SEASON)) {
+            if next < start {
                 break;
             }
             at += MY_TEAM_SEASON;

@@ -1190,6 +1190,35 @@ fn grown_save_is_measured_by_its_first_season() {
 }
 
 #[test]
+fn grown_save_is_measured_after_club_changes_during_a_season() {
+    // As in an FL27 career of issue #5: the club left in January keeps an
+    // entry up to 30 June, and the new club's entry starts inside it.
+    let layout = ml::Layout { team_cap: 800, middle_shift: 0x8000 };
+    let mut data = build_data_in(false, &player_records(), layout);
+    let seasons = [
+        (9, date(2025, 8, 1), date(2026, 6, 30)),
+        (7, date(2026, 1, 1), date(2026, 6, 30)),
+        (7, date(2026, 7, 1), date(2027, 6, 30)),
+        (MANAGED, date(2027, 1, 1), date(2027, 6, 30)),
+    ];
+    for (n, &(club, start, end)) in seasons.iter().enumerate() {
+        my_team_entry(&mut data, layout, n, club, SQUAD);
+        put_words(&mut data, layout.middle(ml::MY_TEAM_CLUB) + n * ml::MY_TEAM_SEASON - 8, &[start.pack(), end.pack()]);
+    }
+    let mut game = open_with(&TempDir::new("mid-season"), data.clone());
+    assert_eq!(game.layout, Some(layout));
+    assert_eq!(game.finances().unwrap().transfer_eur, 50_000_000);
+    assert_eq!(game.manager_name().unwrap(), "Test Manager", "the current club's manager");
+    game.loan(loan(7, false, club_player(7, 2).player_id, 1_000_000, date(2025, 12, 31))).unwrap();
+    game.transfer(TransferRequest::new(Source::Club(MANAGED), 7, club_player(MANAGED, 1).player_id)).unwrap();
+    let first = layout.middle(ml::MY_TEAM_CLUB) - 8;
+    let past = first..first + 3 * ml::MY_TEAM_SEASON;
+    assert_eq!(game.data[past.clone()], data[past], "the past entries stay as they were");
+    let row = wordsn::<4>(&game.data, layout.middle(ml::MY_TEAM) + 3 * ml::MY_TEAM_SEASON + ml::MY_TEAM_ROW);
+    assert_eq!(row[1], club_player(MANAGED, 2).player_id, "the sold player is off the current list");
+}
+
+#[test]
 fn grown_save_whose_first_season_cant_be_told_stays_locked() {
     let layout = ml::Layout { team_cap: 800, middle_shift: 0x8000 };
     let mut data = build_data_in(false, &player_records(), layout);
