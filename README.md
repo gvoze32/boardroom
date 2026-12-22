@@ -14,7 +14,7 @@ What you can do:
 ## Download
 
 Get the latest `.exe` from [Releases](../../releases) and open it. Nothing to
-install.
+install. When there is a new version, Boardroom offers to update itself.
 
 ## How to use
 

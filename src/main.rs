@@ -5,6 +5,7 @@ mod start;
 mod theme;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,6 +96,9 @@ impl Start {
         if let Some(record) = self.take_record() {
             record.worked();
         }
+        if let Ok(exe) = std::env::current_exe() {
+            boardroom::update::clean_up(&exe);
+        }
     }
 }
 
@@ -170,6 +174,17 @@ fn run(graphics: Graphics, start: Arc<Start>) -> Result<(), String> {
         Ok(result) => result.map_err(|e| e.to_string()),
         Err(_) => Err(panic_text.lock().map(|t| t.clone()).unwrap_or_default()),
     }
+}
+
+/// Starts the version an update just put in place.
+pub fn start_new_version(exe: &Path) -> std::io::Result<()> {
+    let mut command = Command::new(exe);
+    // Graphics picked after a failed start are not for the new version, which
+    // tries the default again.
+    if std::env::var_os(ERRORS_VAR).is_some() {
+        command.env_remove(GRAPHICS_VAR).env_remove(ERRORS_VAR);
+    }
+    command.spawn().map(drop)
 }
 
 /// Starts Boardroom again with other graphics; false when that isn't possible.

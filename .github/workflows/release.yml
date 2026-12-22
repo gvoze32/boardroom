@@ -105,11 +105,29 @@ jobs:
       - name: Package
         run: |
           mkdir -p dist
-          cp "target/x86_64-pc-windows-gnu/release/$APP.exe" "dist/$APP-v${{ steps.meta.outputs.version }}-windows-x64.exe"
+          # The same name in every release (EXE in src/update.rs).
+          exe="$APP-windows-x64.exe"
+          cp "target/x86_64-pc-windows-gnu/release/$APP.exe" "dist/$exe"
           cp THIRD_PARTY_NOTICES.md LICENSES/*.txt dist/
           cd dist
           sha256sum * > SHA256SUMS.txt
+          # What the app reads to update itself.
+          printf '{"version":"%s","size":%s,"sha256":"%s"}\n' "${{ steps.meta.outputs.version }}" \
+            "$(stat -c %s "$exe")" "$(sha256sum "$exe" | cut -d' ' -f1)" > update.json
           ls -l
+
+      # The app only takes updates signed with this key; assets/update-key.pub
+      # is its public half.
+      - name: Sign the update
+        if: steps.meta.outputs.release == 'true'
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          key="$RUNNER_TEMP/update-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
+          openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | cmp - assets/update-key.pub
+          openssl pkeyutl -sign -rawin -inkey "$key" -in dist/update.json -out dist/update.json.sig
 
       # Release notes: this version's section of CHANGELOG.md (from its
       # "## vX.Y.Z" heading to the next "## " heading).

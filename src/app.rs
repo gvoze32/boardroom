@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{self, RichText, Theme, vec2};
@@ -128,11 +130,22 @@ enum Job {
     /// Loaded names and the file they came from.
     Names { from: NameSource, result: Result<(PlayerCatalog, String), Error> },
     Update { manual: bool, result: Result<Option<update::Release>, Error> },
+    /// The new version's .exe.
+    Downloaded(Result<Vec<u8>, Error>),
     /// Changes written into the running game; `count` = changes it covered,
     /// `deals` = the names of the transfers and loans in it, in order.
     Live { count: usize, deals: Vec<String>, result: Result<live::Report, Error> },
     /// What the game did with the deals at its day end.
     Deals(Result<DealOutcomes, Error>),
+}
+
+/// Where updating to an offered release stands.
+enum UpdateStep {
+    Offered,
+    /// Bytes received so far.
+    Downloading(Arc<AtomicU64>),
+    /// The new .exe, waiting until Boardroom can restart.
+    Ready(Vec<u8>),
 }
 
 /// Per deal: its name and whether the game completed it (or why not).
@@ -420,6 +433,8 @@ pub struct App {
     busy: usize,
     /// Changes are being written into the running game.
     live_busy: bool,
+    /// Deals in the running game are being waited for.
+    watching_deals: usize,
     status: String,
     tab: Tab,
     /// Setup screen (save, club, names) shown instead of the tabs.
@@ -486,7 +501,7 @@ pub struct App {
     /// (your goals, opponent's goals)
     win_score: (u8, u8),
     // updates
-    update: Option<update::Release>,
+    update: Option<(update::Release, UpdateStep)>,
     logo: egui::TextureHandle,
 }
 
@@ -512,6 +527,7 @@ impl App {
             rx,
             busy: 0,
             live_busy: false,
+            watching_deals: 0,
             status: String::new(),
             tab: Tab::Transfer,
             setup: true,
@@ -611,14 +627,29 @@ impl App {
                     self.busy -= 1;
                     match result {
                         Ok(Some(release)) => {
-                            self.status = format!("New version {} available.", release.tag);
-                            self.update = Some(release);
+                            self.status = format!("New version {} available.", release.tag());
+                            self.update = Some((release, UpdateStep::Offered));
                         }
                         Ok(None) if manual => {
                             self.status = format!("You have the latest version (v{}).", update::CURRENT_VERSION);
                         }
                         Err(e) if manual => self.fail("Check for updates", &e),
                         _ => {}
+                    }
+                }
+                Job::Downloaded(result) => {
+                    let Some((_, step)) = &mut self.update else { continue };
+                    match result {
+                        Ok(exe) => {
+                            *step = UpdateStep::Ready(exe);
+                            if self.restart_blocker().is_none() {
+                                self.install_update(ctx);
+                            }
+                        }
+                        Err(e) => {
+                            *step = UpdateStep::Offered;
+                            self.fail("Couldn't update", &e);
+                        }
                     }
                 }
                 Job::Live { count, deals, result } => {
@@ -664,6 +695,7 @@ impl App {
                     }
                 }
                 Job::Deals(result) => {
+                    self.watching_deals -= 1;
                     match result {
                         Ok(outcomes) => {
                             let failed: Vec<String> = outcomes
@@ -704,7 +736,55 @@ impl App {
     }
 
     fn check_updates(&mut self, ctx: &egui::Context, manual: bool) {
-        self.spawn(ctx, move || Job::Update { manual, result: update::check() });
+        // Not while an update is on its way.
+        if matches!(self.update, None | Some((_, UpdateStep::Offered))) {
+            self.spawn(ctx, move || Job::Update { manual, result: update::check() });
+        }
+    }
+
+    fn download_update(&mut self, ctx: &egui::Context) {
+        let Some((release, step)) = &mut self.update else { return };
+        let done = Arc::new(AtomicU64::new(0));
+        *step = UpdateStep::Downloading(done.clone());
+        let (release, tx, ctx) = (release.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = update::download(&release, &done, || ctx.request_repaint());
+            let _ = tx.send(Job::Downloaded(result));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Why Boardroom can't restart right now without losing something.
+    fn restart_blocker(&self) -> Option<&'static str> {
+        if self.live_busy || self.watching_deals > 0 {
+            Some("Boardroom is still waiting for the running game.")
+        } else if self.game.as_ref().is_some_and(|g| g.history.len() > g.written_to_game()) {
+            Some("Save or cancel your changes first.")
+        } else if self.busy > 0 {
+            Some("Boardroom is still loading.")
+        } else {
+            None
+        }
+    }
+
+    /// Put the downloaded version in place, start it and close this one.
+    fn install_update(&mut self, ctx: &egui::Context) {
+        let Some((_, step @ UpdateStep::Ready(_))) = &mut self.update else { return };
+        let UpdateStep::Ready(exe) = std::mem::replace(step, UpdateStep::Offered) else { return };
+        let result = std::env::current_exe()
+            .map_err(|e| Error::new(format!("Couldn't find Boardroom's own file ({e}).")))
+            .and_then(|path| update::install(&exe, &path).map(|()| path))
+            .and_then(|path| {
+                crate::start_new_version(&path)
+                    .map_err(|e| Error::new(format!("The new version is in place but didn't start ({e}). Open Boardroom again.")))
+            });
+        match result {
+            Ok(()) => {
+                self.update = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => self.fail("Couldn't update", &e),
+        }
     }
 
     fn load_game_folder(&mut self, ctx: &egui::Context, folder: PathBuf) {
@@ -1393,6 +1473,7 @@ impl App {
     /// day end has completed or refused the deals in these request slots.
     fn watch_deals(&mut self, ctx: &egui::Context, slots: Vec<u32>, names: Vec<String>) {
         let extra = self.game_exes();
+        self.watching_deals += 1;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
@@ -1444,22 +1525,46 @@ impl App {
                 }
             });
         });
-        if let Some(release) = self.update.clone() {
-            ui.add_space(4.0);
-            theme::callout(ui, Tone::Info, |ui| {
-                ui.label(RichText::new(format!("New version {} available (you have v{}).", release.tag, update::CURRENT_VERSION)).strong());
-                if let Some(url) = &release.asset_url
-                    && ui.button("Download").clicked()
-                {
-                    ctx.open_url(egui::OpenUrl::new_tab(url));
+        self.update_banner(ui, &ctx);
+    }
+
+    fn update_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let blocker = self.restart_blocker();
+        let Some((release, step)) = &self.update else { return };
+        let (mut download, mut install, mut close) = (false, false, false);
+        ui.add_space(4.0);
+        theme::callout(ui, Tone::Info, |ui| {
+            let tag = release.tag();
+            match step {
+                UpdateStep::Offered => {
+                    ui.label(RichText::new(format!("New version {tag} available (you have v{}).", update::CURRENT_VERSION)).strong());
+                    // Releases only have a Windows .exe.
+                    download = cfg!(windows) && ui.button("Update and restart").clicked();
                 }
-                if ui.button("What's new").clicked() {
-                    ctx.open_url(egui::OpenUrl::new_tab(&release.page_url));
+                UpdateStep::Downloading(done) => {
+                    let part = done.load(Ordering::Relaxed) as f32 / release.size as f32;
+                    ui.label(RichText::new(format!("Downloading {tag}")).strong());
+                    ui.add(egui::ProgressBar::new(part).desired_width(180.0).show_percentage());
                 }
-                if ui.small_button("Close").clicked() {
-                    self.update = None;
+                UpdateStep::Ready(_) => {
+                    ui.label(RichText::new(format!("{tag} is ready.")).strong());
+                    install = ui.add_enabled(blocker.is_none(), egui::Button::new("Restart now")).clicked();
+                    if let Some(reason) = blocker {
+                        ui.label(reason);
+                    }
                 }
-            });
+            }
+            if ui.button("What's new").clicked() {
+                ctx.open_url(egui::OpenUrl::new_tab(release.page_url()));
+            }
+            close = !matches!(step, UpdateStep::Downloading(_)) && ui.small_button("Close").clicked();
+        });
+        if download {
+            self.download_update(ctx);
+        } else if install {
+            self.install_update(ctx);
+        } else if close {
+            self.update = None;
         }
     }
 

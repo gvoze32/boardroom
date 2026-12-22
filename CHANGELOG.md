@@ -2,6 +2,17 @@
 
 Each release on GitHub shows the section for its version.
 
+## v0.5.0
+
+### Added
+- Boardroom updates itself. When there is a new version, click "Update and restart": it downloads the new version,
+  checks that it really comes from Boardroom's release, takes the old one's place and opens again. With unsaved
+  changes, or while the running game still has deals to complete, it waits until you click "Restart now".
+
+### Changed
+- The download is now called `Boardroom-windows-x64.exe`, without the version, because updates keep the file's name.
+  From v0.4.6 or older, download this version by hand once.
+
 ## v0.4.6
 
 ### Fixed

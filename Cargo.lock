@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "boardroom"
-version = "0.4.6"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -508,6 +508,7 @@ dependencies = [
  "memmap2",
  "regex",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
