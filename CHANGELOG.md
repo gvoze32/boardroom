@@ -2,6 +2,18 @@
 
 Each release on GitHub shows the section for its version.
 
+## v0.4.6
+
+### Fixed
+- Boardroom no longer closes without a word when it can't open its window. When DirectX 12 can't start, it tries
+  OpenGL and then drawing on the CPU. When nothing works, it shows a message with the reason.
+- When a graphics driver crashes during the start, open Boardroom again: it goes on with the next option, and
+  remembers the one that worked until the next version.
+
+### Changed
+- On Windows, Boardroom uses DirectX 12 instead of Vulkan, and the power-saving graphics card when there are two.
+  An editor doesn't need the gaming one.
+
 ## v0.4.5
 
 ### Fixed

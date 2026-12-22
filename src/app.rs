@@ -83,7 +83,7 @@ fn parse_amount(text: &str) -> Result<i64, ()> {
     Ok((value * mult).round_ties_even() as i64)
 }
 
-fn home() -> Option<PathBuf> {
+pub fn home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
 }
 

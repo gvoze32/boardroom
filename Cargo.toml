@@ -1,6 +1,6 @@
 [package]
 name = "boardroom"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 rust-version = "1.89"
 description = "Master League transfer & budget editor for Football Life 2027 / 2026 / PES 2021 saves"
@@ -18,7 +18,8 @@ strip = true
 
 [dependencies]
 chrono = "0.4.45"
-eframe = "0.37.0"
+# glow: OpenGL, for when DirectX 12 can't start.
+eframe = { version = "0.37.0", features = ["glow"] }
 egui_extras = "0.37.0"
 flate2 = "1.1.10"
 memchr = "2.8.3"

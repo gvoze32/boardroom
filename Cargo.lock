@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "boardroom"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "chrono",
  "eframe",
@@ -883,6 +883,7 @@ dependencies = [
  "egui-winit",
  "egui_glow",
  "egui_system_font_provider",
+ "glow",
  "glutin",
  "glutin-winit",
  "image",
