@@ -53,7 +53,7 @@
 //! records), which journal the previous bytes, so undo is byte-exact and
 //! saving can prove that nothing outside the journal changed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -192,7 +192,8 @@ pub struct Player {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     Club(usize),
-    /// National-team players without a club; some may be free agents.
+    /// Players in no club's squad: free agents, and players of clubs outside
+    /// the game (`MasterLeague::others` tells them apart).
     Others,
 }
 
@@ -343,6 +344,16 @@ fn u16_at(d: &[u8], o: usize) -> u16 {
 }
 fn u32_at(d: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(d[o..o + 4].try_into().unwrap())
+}
+
+/// A date field of a player record that is empty.
+fn no_date(word: u32) -> bool {
+    word == 0xFFFF || word == 0xFFFF_FFFF
+}
+
+/// The contract end in a player record, when it is a date.
+fn contract_end(record: &[u8]) -> Option<Date> {
+    Date::unpack(u32_at(record, playerdb::R_CONTRACT_END)).filter(|d| (2000..=2150).contains(&d.year))
 }
 
 /// A NUL-padded field holding one line of UTF-8 text.
@@ -753,8 +764,26 @@ impl MasterLeague {
         }
     }
 
+    /// The players of `Source::Others`. The date is set for those of a club
+    /// outside the game, which shows their team as "OTHER" and doesn't let you
+    /// sign them: their contract there runs until then. The rest are free
+    /// agents, as far as the player records can be read.
+    pub fn others(&self) -> Vec<(Player, Option<Date>)> {
+        let key = |internal_id: u32, player_id: u32| (internal_id & 0xFFFF, player_id);
+        let outside: HashMap<(u32, u32), Date> = self
+            .records
+            .chunks_exact(playerdb::RECORD)
+            .filter(|r| u32_at(r, playerdb::R_SEASON_CLUB) == playerdb::NO_CLUB)
+            .filter_map(|r| {
+                let end = contract_end(r).filter(|end| self.game_date.is_none_or(|today| *end >= today))?;
+                Some((key(u32_at(r, playerdb::R_INTERNAL), u32_at(r, playerdb::R_PLAYER)), end))
+            })
+            .collect();
+        self.other_candidates().into_iter().map(|p| (p, outside.get(&key(p.internal_id, p.player_id)).copied())).collect()
+    }
+
     /// Players without a club: national-team players who are in no club's
-    /// squad, then free agents who are in no squad at all (see `record_free_agents`).
+    /// squad, then those who are in no squad at all (see `record_candidates`).
     pub fn other_candidates(&self) -> Vec<Player> {
         let in_clubs: HashSet<u32> =
             (0..self.teams.len()).flat_map(|i| self.club_roster(i)).map(|p| p.player_id).collect();
@@ -779,18 +808,18 @@ impl MasterLeague {
         let national: Vec<Player> = found.into_iter().filter(|(pid, _)| !ambiguous.contains(pid)).map(|(_, p)| p).collect();
         let listed: HashSet<u32> = in_clubs.iter().chain(ambiguous.iter()).copied().chain(national.iter().map(|p| p.player_id)).collect();
         let mut out = national;
-        out.extend(self.record_free_agents(&listed));
+        out.extend(self.record_candidates(&listed));
         out
     }
 
-    /// Free agents that are in no squad (not even a national team's): their
+    /// Players that are in no squad (not even a national team's): their
     /// record has no club, or the game released them (it keeps the old club
     /// but no contract and no loan). Youth players of the managed club have
     /// no club in their record either; they are in its registration table and
     /// left out, so without that table (or a managed club) there are none.
     /// Players of The Old Boys and World Selection, `listed` players and
     /// players with two records are left out too.
-    fn record_free_agents(&self, listed: &HashSet<u32>) -> Vec<Player> {
+    fn record_candidates(&self, listed: &HashSet<u32>) -> Vec<Player> {
         let Some(registered) = self.registered_players() else { return Vec::new() };
         let special = (self.national.end..(self.national.end + SPECIAL_TEAMS).min(self.table_len())).flat_map(|i| {
             let base = Self::base(i);
@@ -804,9 +833,8 @@ impl MasterLeague {
             if p.player_id == 0 || p.player_id >= 0x8000_0000 || listed.contains(&p.player_id) {
                 continue;
             }
-            let none = |v: u32| v == 0xFFFF || v == 0xFFFF_FFFF;
             let no_club = u32_at(r, playerdb::R_SEASON_CLUB) == playerdb::NO_CLUB;
-            let released = none(u32_at(r, playerdb::R_CONTRACT_END)) && none(u32_at(r, playerdb::R_LOAN_END));
+            let released = no_date(u32_at(r, playerdb::R_CONTRACT_END)) && no_date(u32_at(r, playerdb::R_LOAN_END));
             let candidate = (no_club || released) && !registered.contains(&p.player_id) && !special.contains(&p.player_id);
             // A second record of the same player makes him ambiguous, free or not.
             free.entry(p.player_id).and_modify(|e| *e = None).or_insert(candidate.then_some(p));
@@ -1928,13 +1956,28 @@ impl MasterLeague {
             .collect()
     }
 
+    /// The player's record; `None` when it can't be read.
+    fn record_of(&self, player: &Player) -> Option<&[u8]> {
+        let off = self.players.as_ref()?.record(&self.records, player).ok()?;
+        self.records.get(off..off + playerdb::RECORD)
+    }
+
+    /// Yearly salary in the player's record: what his club pays him, or for a
+    /// free agent his last one. `None` when it can't be read, or when his
+    /// contract end is neither a date nor empty (seen next to impossible
+    /// salaries, probably from another tool).
+    pub fn recorded_salary_eur(&self, player: &Player) -> Option<i64> {
+        let r = self.record_of(player)?;
+        let units = u32_at(r, playerdb::R_SALARY);
+        let sound = contract_end(r).is_some() || no_date(u32_at(r, playerdb::R_CONTRACT_END));
+        (sound && units > 0).then_some(units as i64 * SALARY_UNIT as i64)
+    }
+
     /// Loan details from the player's record: the loan end, and the club
     /// he came from this season. `None` when he isn't on loan (or his
     /// record can't be read).
     pub fn loan_of(&self, player: &Player) -> Option<LoanInfo> {
-        let db = self.players.as_ref()?;
-        let off = db.record(&self.records, player).ok()?;
-        let r = &self.records[off..off + playerdb::RECORD];
+        let r = self.record_of(player)?;
         let end = u32_at(r, playerdb::R_LOAN_END);
         if r[playerdb::R_FLAGS] & playerdb::FLAG_LOAN == 0 && end == playerdb::NO_LOAN {
             return None;

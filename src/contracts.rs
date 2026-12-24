@@ -37,6 +37,9 @@ pub const STATUS_AGREED: u8 = 4;
 const MAX_WALK: usize = 400;
 const MAX_TRAILING_BLANKS: usize = 12;
 const NO_INDEX: u32 = 0xFFFF;
+/// Contract indexes and offer ids are 16-bit numbers that grow through a
+/// career, past 1,023 in long ones (The Gaffer). They stay below this; 0xFFFF = none.
+pub const NUMBER_LIMIT: u32 = 0xFFF0;
 const TEAM_MASK: u32 = 0x3FFF;
 /// Blank row as written by the game.
 pub const BLANK: [u32; 12] =
@@ -172,7 +175,7 @@ pub fn is_record(t: Option<Words>) -> bool {
         && t[W_SALARY] < 10_000_000
         && end_ok
         && t[W_TAIL] & 0xFFFF == 0xFFFF
-        && (index <= 2000 || index == NO_INDEX)
+        && (index < NUMBER_LIMIT || index == NO_INDEX)
 }
 
 fn contract_at(data: &[u8], off: usize) -> Option<Contract> {

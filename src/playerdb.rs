@@ -22,8 +22,8 @@
 //! | +52 | 4 × (u16 competition, u16 flags): competitions he is registered for, `(0xFFFF, 0)` = free |
 //! | +116 | u32 annual salary (× €100), equal to his contract row |
 //! | +124 | club he joined from this season (`0xFFFFFFFF` = none) |
-//! | +128 | club at the start of the season (`0xFFFFFFFF` = free agent) |
-//! | +132 | contract end, equal to his contract row |
+//! | +128 | club at the start of the season (`0xFFFFFFFF` = none) |
+//! | +132 | contract end, equal to his contract row (`0xFFFF` = none) |
 //! | +136 | joined / contract start date |
 //! | +140 | loan end (`0xFFFF` = not on loan) |
 //! | +153 | flags: `0x0C` moved this season, `0x80` on loan |
@@ -33,6 +33,12 @@
 //! `0x0C` in +153 and +154 to 4, keeps +128 and re-registers competitions
 //! (sometimes none). The editor clears the registrations: a state the game
 //! itself leaves, unlike registrations for the old club's competitions.
+//!
+//! A free agent has no contract end. A player in no squad with no club at +128
+//! but a contract that still runs plays for a club outside the game, which
+//! shows his team as "OTHER" (The Gaffer). Checked on two pairs of saves: the
+//! game signed 218 players from no club, all of them without a contract end,
+//! and none of the about 1,850 others.
 
 use std::io::{Read, Write};
 
@@ -69,6 +75,7 @@ pub const STATE_MOVED: u8 = 4;
 pub const STATE_FREE_AGENT: u8 = 0;
 pub const NO_CLUB: u32 = 0xFFFF_FFFF;
 pub const NO_LOAN: u32 = 0xFFFF;
+pub const NO_CONTRACT: u32 = 0xFFFF;
 
 fn be32(d: &[u8], o: usize) -> Option<usize> {
     Some(u32::from_be_bytes(d.get(o..o.checked_add(4)?)?.try_into().unwrap()) as usize)
@@ -271,8 +278,9 @@ pub fn moved(record: &[u8], p: &Player, m: &Move) -> Result<Vec<u8>, Error> {
     Ok(r)
 }
 
-/// The record of a released player, shaped like the game's free agents; his
-/// last salary and contract dates stay.
+/// The record of a released player, shaped like the game's free agents. His
+/// contract end goes, or he would count as a player of a club outside the
+/// game; his last salary and joining date stay.
 pub fn released(record: &[u8], p: &Player) -> Result<Vec<u8>, Error> {
     if on_loan(record) {
         return Err(Error::new(format!("Player ID {} is on loan. The game ends the loan, not the editor.", p.player_id)));
@@ -280,6 +288,7 @@ pub fn released(record: &[u8], p: &Player) -> Result<Vec<u8>, Error> {
     let mut r = record.to_vec();
     put32(&mut r, R_FROM_CLUB, NO_CLUB);
     put32(&mut r, R_SEASON_CLUB, NO_CLUB);
+    put32(&mut r, R_CONTRACT_END, NO_CONTRACT);
     clear_competitions(&mut r);
     r[R_FLAGS] &= !FLAG_MOVED;
     r[R_STATE] = STATE_FREE_AGENT;

@@ -39,7 +39,7 @@
 use std::collections::BTreeSet;
 
 use crate::Error;
-use crate::contracts::{ContractTable, Date, RECORD, words};
+use crate::contracts::{ContractTable, Date, NUMBER_LIMIT, RECORD, words};
 use crate::masterleague::{Layout, Player};
 
 const HEADER_MAGIC: u32 = 0x0007_4574;
@@ -148,7 +148,7 @@ fn is_offer_blank(w: &[u32; 15]) -> bool {
 /// Players past the first 65,535 (Mod Studio worlds) have 0xFFFF as internal
 /// id, so a used row is told apart from a free one by its player id.
 fn is_offer(w: &[u32; 15]) -> bool {
-    w[0] & 0xFFFF < 2000 && w[1] != 0xFFFF_FFFF && w[7] != 0xFFFF_FFFF && w[9] != 0
+    w[0] & 0xFFFF < NUMBER_LIMIT && w[1] != 0xFFFF_FFFF && w[7] != 0xFFFF_FFFF && w[9] != 0
 }
 
 /// Index of the first free entry among `max` entries classified by `entry`
@@ -275,12 +275,13 @@ impl DealTables {
             })
         })
         .map_err(failed("offers", offers, OFFER_RECORD))?;
+        let number = |n: u16| (n as u32) < NUMBER_LIMIT;
         let agreed_free = first_free(MAX_AGREED, |i| {
             let [id, index, _] = u16s::<3>(data, table.first + AGREED_OFFSET + i * AGREED_ENTRY)?;
             Some(match (id, index) {
                 (NONE16, NONE16) => Entry::Free,
                 // A free agent's deal has no offer: (contract index, 0xFFFF).
-                (id, index) if id < 2000 && (index < 2000 || index == NONE16) => Entry::Used,
+                (id, index) if number(id) && (number(index) || index == NONE16) => Entry::Used,
                 _ => Entry::Unknown,
             })
         })
@@ -310,8 +311,8 @@ impl DealTables {
             let [owner, filler] = u16s::<2>(data, block)?;
             // A cleared round keeps its dates; only the number is reset.
             let rounds_ok = (0..TIMELINE_ROUNDS).all(|r| {
-                u16s::<6>(data, block + 4 + r * TIMELINE_ROUND).is_some_and(|[number, _, y1, _, y2, _]| {
-                    number == NONE16 || (number < 2000 && (2000..=2150).contains(&y1) && (2000..=2150).contains(&y2))
+                u16s::<6>(data, block + 4 + r * TIMELINE_ROUND).is_some_and(|[n, _, y1, _, y2, _]| {
+                    n == NONE16 || (number(n) && (2000..=2150).contains(&y1) && (2000..=2150).contains(&y2))
                 })
             });
             Some(match (owner, filler, rounds_ok) {
@@ -416,7 +417,7 @@ impl DealTables {
         let mut used: BTreeSet<u32> = table.rows(data).iter().map(|c| c.index).collect();
         used.extend(offers.iter().map(|w| w[0] & 0xFFFF));
         let offer_id = (0..).find(|n| !used.contains(n)).unwrap();
-        if offer_id >= 2000 {
+        if offer_id >= NUMBER_LIMIT {
             return Err(Error::new("No free offer number is left."));
         }
         let offer = [
@@ -472,7 +473,7 @@ impl DealTables {
         let free_from = |start: u32| (start..).find(|n| !used.contains(n)).unwrap();
         let offer_id = deal.seller_ref.map(|_| free_from(0));
         let index = free_from(offer_id.map_or(0, |id| id + 1));
-        if index >= 2000 {
+        if index >= NUMBER_LIMIT {
             return Err(Error::new("No free contract number is left."));
         }
 

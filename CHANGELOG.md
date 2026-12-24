@@ -2,6 +2,27 @@
 
 Each release on GitHub shows the section for its version.
 
+## v0.6.0
+
+### Added
+- Players of clubs outside the game are no longer mixed in with the free agents. The game shows their club as "OTHER"
+  and doesn't let you sign them. They are hidden until you tick "Show OTHER players" on the transfer tab. They are then
+  listed with the end of their contract, and selecting one shows a warning.
+
+### Changed
+- The suggested salary now fits players who are much weaker or stronger than your squad. When your five closest players
+  aren't all within 2 OVR of him, Boardroom suggests the player's own salary from the save. Before, a weak player
+  joining a top club got a star's salary.
+- The "31 Dec" button for loans is only there when the loan starts between June and September. A loan that starts in
+  January only has "30 Jun". For a loan that starts in June, "30 Jun" is now June of the next year.
+
+### Fixed
+- A player you release no longer keeps the end date of his old contract in the save. The game's own free agents don't
+  have one, and it made him look like a player of a club outside the game. Players you released with v0.5.0 or older
+  still have it, so they are listed as "OTHER".
+- Contract and offer numbers above 2,000 are recognised. In a career long enough to reach them, Boardroom wouldn't have
+  found your contracts or agreed any deals.
+
 ## v0.5.0
 
 ### Added

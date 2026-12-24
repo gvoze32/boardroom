@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use boardroom::contracts::{BLANK, RECORD};
+use boardroom::contracts::{BLANK, RECORD, is_record};
 use boardroom::crypto;
 use boardroom::deals;
 use boardroom::masterleague::{self as ml, Finances, LoanRequest, MasterLeague, Source, TransferRequest};
@@ -217,6 +217,64 @@ fn agreed_deal_waits_for_the_game_to_move_the_player() {
     game.undo().unwrap();
     game.undo().unwrap();
     assert_eq!(game.data, original);
+}
+
+/// The fixture deep into a career: the game's contract and offer numbers are
+/// `shift` higher, also in a deal agreed in the game (`shift` + 50 and + 51).
+fn late_career(shift: u32) -> Vec<u8> {
+    let mut data = build_data(false);
+    for row in 0..=SQUAD {
+        let at = FIRST_ROW + row * RECORD;
+        let word = u32_at(&data, at);
+        put_words(&mut data, at, &[word + shift]);
+    }
+    let (nc, nj) = NEGOTIATING;
+    let offer = negotiation_offer(club_player(nc, nj), nc);
+    put_words(&mut data, FIRST_ROW + deals::OFFERS_OFFSET, &[offer[0] + shift]);
+    let pair = u16_bytes(&[(shift + 50) as u16, (shift + 51) as u16, 0xFFFF]);
+    let agreed = FIRST_ROW + deals::AGREED_OFFSET;
+    data[agreed..agreed + pair.len()].copy_from_slice(&pair);
+    for (block, number) in [(0, shift + 39), (1, shift + 40)] {
+        let at = timeline_slot(0) + block * deals::TIMELINE_BLOCK + 4;
+        data[at..at + 2].copy_from_slice(&(number as u16).to_le_bytes());
+    }
+    data
+}
+
+#[test]
+fn contract_and_offer_numbers_past_2000_are_the_games_too() {
+    for shift in [1_990, 5_000, 60_000] {
+        let mut game = open_with(&TempDir::new("late-career"), late_career(shift));
+        assert_eq!(game.contract_count(), SQUAD, "numbers from {shift}");
+        // The lowest free numbers are free again: 0 for the offer, 1 for the contract.
+        let target = club_player(7, 2);
+        let op = game.transfer(agreed(7, target.player_id)).unwrap();
+        assert!(op.description.contains("deal agreed"), "{}", op.description);
+        assert_eq!(words(&game.data, FIRST_ROW + (SQUAD + 1) * RECORD)[0], 1);
+        assert_eq!(wordsn::<15>(&game.data, FIRST_ROW + deals::OFFERS_OFFSET + deals::OFFER_RECORD)[0], 0);
+        let second = FIRST_ROW + deals::AGREED_OFFSET + deals::AGREED_ENTRY;
+        assert_eq!(&game.data[second..second + 6], &u16_bytes(&[0, 1, 0xFFFF])[..]);
+        // A loan takes the next one.
+        game.loan(loan(8, false, club_player(8, 1).player_id, 0, date(2026, 6, 30))).unwrap();
+        assert_eq!(wordsn::<15>(&game.data, FIRST_ROW + deals::OFFERS_OFFSET + 2 * deals::OFFER_RECORD)[0], 2);
+    }
+}
+
+#[test]
+fn a_player_joining_right_away_continues_high_contract_numbers() {
+    let mut data = late_career(5_000);
+    data[FIRST_ROW - RECORD + 32] ^= 1;
+    let mut game = open_with(&TempDir::new("late-career-fallback"), data);
+    let target = club_player(7, 2);
+    game.transfer(agreed(7, target.player_id)).unwrap();
+    assert_eq!(game.contract_of(&target).unwrap().index, 5_000 + NEGOTIATION_INDEX + 1);
+}
+
+#[test]
+fn a_contract_number_past_the_16_bit_range_is_not_a_contract() {
+    let row = |index: u32| Some(row(club_player(0, 0), 10_000, 0, date(2027, 6, 30), index, team_ref(0), 5, None));
+    assert!([0, 2_001, 0xFFEF, 0xFFFF].into_iter().all(|i| is_record(row(i))), "0xFFFF = not assigned");
+    assert!([0xFFF0, 0xFFFE].into_iter().all(|i| !is_record(row(i))));
 }
 
 #[test]
@@ -729,16 +787,18 @@ fn broken_squad_lists_are_found_and_repaired() {
     assert_eq!((plan(&game, 5), plan(&game, 7), plan(&game, 8)), before);
 }
 
-/// Records with three more players outside every squad: a free agent, one the
-/// game released (old club kept, no contract) and a youth player of the managed club.
-fn with_unlisted_players() -> (Vec<u8>, [ml::Player; 3]) {
+/// Records with four more players outside every squad: a free agent, one the
+/// game released (old club kept, no contract), a youth player of the managed
+/// club, and a player of a club outside the game (no club, contract running).
+fn with_unlisted_players() -> (Vec<u8>, [ml::Player; 4]) {
     let mut records = player_records();
-    let unlisted = [950_000u32, 950_001, 950_002].map(|pid| ml::Player { internal_id: pid - 890_000, player_id: pid });
-    for (k, p) in unlisted.iter().enumerate() {
+    let unlisted = [950_000u32, 950_001, 950_002, 950_003].map(|pid| ml::Player { internal_id: pid - 890_000, player_id: pid });
+    let (no_club, running) = (pdb::NO_CLUB, date(2026, 6, 30).pack());
+    let terms = [(no_club, pdb::NO_CONTRACT), (team_ref(3), pdb::NO_CONTRACT), (no_club, running), (no_club, running)];
+    for (p, (club, end)) in unlisted.iter().zip(terms) {
         let o = record_at(*p);
         put_words(&mut records, o + pdb::R_INTERNAL, &[p.internal_id, p.player_id]);
-        let (club, end) = if k == 1 { (team_ref(3), 0xFFFF) } else { (pdb::NO_CLUB, date(2026, 6, 30).pack()) };
-        put_words(&mut records, o + pdb::R_FROM_CLUB, &[pdb::NO_CLUB, club, end, 0, pdb::NO_LOAN]);
+        put_words(&mut records, o + pdb::R_FROM_CLUB, &[no_club, club, end, 0, pdb::NO_LOAN]);
     }
     let mut data = build_data_with_records(false, &records);
     // The managed club's registration table: its squad, then its youth player.
@@ -752,7 +812,7 @@ fn with_unlisted_players() -> (Vec<u8>, [ml::Player; 3]) {
 
 #[test]
 fn free_agents_outside_every_squad_can_be_signed_but_youth_players_are_left_out() {
-    let (data, [free, released, youth]) = with_unlisted_players();
+    let (data, [free, released, youth, _]) = with_unlisted_players();
     let mut game = open_with(&TempDir::new("free-agents"), data);
     let others = game.roster(Source::Others);
     assert!(others.contains(&free) && others.contains(&released));
@@ -765,13 +825,57 @@ fn free_agents_outside_every_squad_can_be_signed_but_youth_players_are_left_out(
 
 #[test]
 fn without_the_registration_table_only_national_team_players_are_listed() {
-    let (mut data, [free, released, _]) = with_unlisted_players();
+    let (mut data, [free, released, ..]) = with_unlisted_players();
     let table = ml::Layout::PLAIN.upper(ml::REGISTRATION);
     data[table..table + ml::REGISTRATION_ROWS * ml::REGISTRATION_ROW].fill(0);
     let game = open_with(&TempDir::new("free-agents-no-table"), data);
     let others = game.roster(Source::Others);
     assert!(!others.contains(&free) && !others.contains(&released));
     assert_eq!(others.len(), 2 * NATIONAL);
+}
+
+#[test]
+fn players_of_clubs_outside_the_game_are_told_from_free_agents() {
+    let (data, [free, released, youth, outside]) = with_unlisted_players();
+    let mut game = open_with(&TempDir::new("outside-clubs"), data);
+    let until = |game: &MasterLeague, p: ml::Player| {
+        game.others().into_iter().find(|(q, _)| *q == p).unwrap_or_else(|| panic!("{p:?} isn't listed")).1
+    };
+    let players: Vec<ml::Player> = game.others().into_iter().map(|(p, _)| p).collect();
+    assert_eq!(players, game.roster(Source::Others), "the same players, in the same order");
+    assert!(!players.contains(&youth));
+    assert_eq!((until(&game, free), until(&game, released)), (None, None));
+    assert_eq!(until(&game, outside), Some(date(2026, 6, 30)));
+    // The last day still counts; a contract that has ended leaves a free agent.
+    game.game_date = Some(date(2026, 6, 30));
+    assert_eq!(until(&game, outside), Some(date(2026, 6, 30)));
+    game.game_date = Some(date(2026, 7, 1));
+    assert_eq!(until(&game, outside), None);
+    // A national team's player without a club: his roster id has high bits his record lacks.
+    let national = ml::Player { internal_id: 500_000, player_id: 900_000 };
+    assert_eq!(until(&game, national), None);
+    let at = record_at(national) + pdb::R_CONTRACT_END;
+    game.records[at..at + 4].copy_from_slice(&date(2028, 1, 31).pack().to_le_bytes());
+    assert_eq!(until(&game, national), Some(date(2028, 1, 31)));
+    // Neither a date nor empty: nothing says he has a club.
+    game.records[at..at + 4].copy_from_slice(&900_000u32.to_le_bytes());
+    assert_eq!(until(&game, national), None);
+}
+
+#[test]
+fn recorded_salary_needs_a_sound_contract_end() {
+    let dir = TempDir::new("recorded-salary");
+    let mut game = open(&dir);
+    let (player, free) = (club_player(7, 2), ml::Player { internal_id: 500_000, player_id: 900_000 });
+    assert_eq!((game.recorded_salary_eur(&player), game.recorded_salary_eur(&free)), (Some(500_000), Some(200_000)));
+    let at = record_at(player);
+    // As seen in a save another tool wrote: the player id where the contract end belongs.
+    game.records[at + pdb::R_CONTRACT_END..at + pdb::R_CONTRACT_END + 4].copy_from_slice(&127_516u32.to_le_bytes());
+    assert_eq!(game.recorded_salary_eur(&player), None);
+    let other = club_player(7, 3);
+    game.records[record_at(other) + pdb::R_SALARY..record_at(other) + pdb::R_SALARY + 4].fill(0);
+    assert_eq!(game.recorded_salary_eur(&other), None);
+    assert_eq!(game.recorded_salary_eur(&ml::Player { internal_id: 1, player_id: 1 }), None, "not his record");
 }
 
 #[test]
@@ -838,6 +942,10 @@ fn release_leaves_a_free_agent_record() {
     assert_eq!(wordsn::<4>(r, pdb::R_COMPETITIONS), [0xFFFF; 4]);
     assert_eq!((r[pdb::R_FLAGS], r[pdb::R_STATE]), (0x01, 0));
     assert_eq!(u32_at(r, pdb::R_SALARY), managed_terms(0).0, "last salary stays as his demand");
+    assert_eq!(u32_at(r, pdb::R_CONTRACT_END), pdb::NO_CONTRACT);
+    assert_eq!(u32_at(r, pdb::R_JOINED), date(START.0, START.1, START.2).pack());
+    // Listed through his national team: a free agent, not a player of a club outside the game.
+    assert!(game.others().contains(&(player, None)));
     assert_eq!(squad_numbers(&game, MANAGED), (1..SQUAD).map(|j| shirt(MANAGED, j)).collect::<Vec<_>>());
     assert!(!my_team(&game).contains(&player.player_id));
 }

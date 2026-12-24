@@ -75,25 +75,25 @@ pub fn u32_at(d: &[u8], o: usize) -> u32 {
 /// competitions, the "Others" as free agents.
 pub fn player_records() -> Vec<u8> {
     let mut r = vec![0u8; 0x10000 * pdb::RECORD];
-    let mut fill = |p: ml::Player, club: u32, salary: u32, end: Date, competitions: [u32; 4]| {
+    let mut fill = |p: ml::Player, club: u32, salary: u32, end: u32, competitions: [u32; 4]| {
         let o = record_at(p);
         put(&mut r, o + pdb::R_INTERNAL, &(p.internal_id as u16).to_le_bytes());
         put_words(&mut r, o + pdb::R_PLAYER, &[p.player_id]);
         put_words(&mut r, o + pdb::R_COMPETITIONS, &competitions);
         put_words(&mut r, o + pdb::R_SALARY, &[salary]);
-        put_words(&mut r, o + pdb::R_FROM_CLUB, &[pdb::NO_CLUB, club, end.pack(), date(START.0, START.1, START.2).pack(), pdb::NO_LOAN]);
+        put_words(&mut r, o + pdb::R_FROM_CLUB, &[pdb::NO_CLUB, club, end, date(START.0, START.1, START.2).pack(), pdb::NO_LOAN]);
         put(&mut r, o + 152, &[0x64, 0x01, 0x07, 0x00]);
     };
     for c in 0..RECORDED_CLUBS {
         for j in 0..SQUAD {
             let (salary, end) = if c == MANAGED { managed_terms(j) } else { (5_000, date(2027, 6, 30)) };
-            fill(club_player(c, j), team_ref(c), salary, end, COMPETITIONS);
+            fill(club_player(c, j), team_ref(c), salary, end.pack(), COMPETITIONS);
         }
     }
     for n in 0..NATIONAL {
         for k in 0..2 {
             let p = ml::Player { internal_id: (500_000 + n * 2 + k) as u32, player_id: (900_000 + n * 2 + k) as u32 };
-            fill(p, pdb::NO_CLUB, 2_000, date(2027, 1, 31), [0xFFFF; 4]);
+            fill(p, pdb::NO_CLUB, 2_000, pdb::NO_CONTRACT, [0xFFFF; 4]);
         }
     }
     r

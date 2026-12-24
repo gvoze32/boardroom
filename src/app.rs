@@ -49,6 +49,25 @@ fn next_on(after: Date, month: u8, day: u8) -> Date {
     Date::new(after.year, month, day).filter(|d| *d >= after).or_else(|| Date::new(after.year + 1, month, day)).unwrap_or(after)
 }
 
+/// 30 June of the season a loan starting on `arrival` is for. In June that is
+/// the season about to begin.
+fn season_end(arrival: Date) -> Date {
+    next_on(if arrival.month == 6 { Date { month: 7, day: 1, ..arrival } } else { arrival }, 6, 30)
+}
+
+/// Usual ends of a loan starting on `arrival`: half the season, only for a loan
+/// that starts with it (June to September), and the season's end.
+fn loan_ends(arrival: Date) -> Vec<(&'static str, Date)> {
+    let half = (6..=9).contains(&arrival.month).then(|| ("31 Dec", next_on(arrival, 12, 31)));
+    half.into_iter().chain([("30 Jun", season_end(arrival))]).collect()
+}
+
+/// The club of a player whose club isn't in the game, which calls it "OTHER",
+/// with the end of his contract there.
+fn outside_club(until: Date) -> String {
+    format!("OTHER until {until}")
+}
+
 /// Arrival date of a deal agreed `today`, noting when it waits for the transfer window.
 fn arrival_text(today: Date, wait_for_window: bool) -> String {
     let day = deals::arrival_date(today, wait_for_window);
@@ -189,6 +208,8 @@ struct ResultRow {
     player: Player,
     info: PlayerInfo,
     club: String,
+    /// He plays for a club outside the game, under contract until then.
+    outside_until: Option<Date>,
     /// Yearly salary of a player at your club, as shown (`?` when unreadable).
     wage: String,
     wage_eur: Option<i64>,
@@ -198,6 +219,8 @@ struct ResultRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Terms {
     salary_eur: i64,
+    /// The salary is the player's own in the save, not one of your squad's.
+    own_salary: bool,
     /// Suggested release clause and, from a club, transfer fee: what your club
     /// asks for similar players. `None` when none of them has a clause.
     price_eur: Option<i64>,
@@ -210,21 +233,31 @@ struct Terms {
 
 /// Squad players a signing's terms are compared with.
 const SUGGEST_PEERS: usize = 5;
+/// Their salaries say something about his only when all are this close in OVR.
+/// Against 442 transfers the game made itself, their median was typically off
+/// by a factor of 1.2 up to here and 2.6 from 5 OVR on; the player's own
+/// salary was off by 1.2 to 1.3 at any distance.
+const SUGGEST_OVR_GAP: i64 = 2;
 
 /// Normal terms for a player of `overall` at your club, from `squad`
 /// (OVR, yearly salary, release clause; EUR, 0 = no clause): the median salary
 /// and the median release clause (of those who have one) of the squad players
-/// closest in OVR, and 3 years (2 from age 30, 1 from age 33). The save has no
-/// market value, so the clause also stands for the fee. Amounts are rounded to
-/// two significant digits. `None` without squad contracts.
-fn suggest_terms(overall: i64, age: Option<u32>, squad: &[(i64, i64, i64)]) -> Option<Terms> {
+/// closest in OVR, and 3 years (2 from age 30, 1 from age 33). When they aren't
+/// close (`SUGGEST_OVR_GAP`), the salary is `own_salary`, his own in the save,
+/// if known. The save has no market value, so the clause also stands for the
+/// fee. Amounts are rounded to two significant digits. `None` without squad
+/// contracts.
+fn suggest_terms(overall: i64, age: Option<u32>, own_salary: Option<i64>, squad: &[(i64, i64, i64)]) -> Option<Terms> {
     let mut peers = squad.to_vec();
     peers.sort_by_key(|&(o, ..)| ((o - overall).abs(), -o));
     peers.truncate(SUGGEST_PEERS);
+    let close = peers.iter().all(|p| (p.0 - overall).abs() <= SUGGEST_OVR_GAP);
+    let own_salary = own_salary.filter(|_| !close);
     let salary = median(peers.iter().map(|p| p.1).collect())?;
     let price = median(peers.iter().map(|p| p.2).filter(|&r| r > 0).collect());
     Some(Terms {
-        salary_eur: round_amount(salary),
+        salary_eur: round_amount(own_salary.unwrap_or(salary)),
+        own_salary: own_salary.is_some(),
         price_eur: price.map(round_amount),
         years: match age {
             Some(a) if a >= 33 => 1,
@@ -462,6 +495,10 @@ pub struct App {
     age: (i64, i64),
     results: Vec<ResultRow>,
     results_dirty: bool,
+    /// List players of clubs outside the game ("OTHER") too.
+    show_outside: bool,
+    /// How many of them match the search and filters, listed or not.
+    outside_count: usize,
     selected: Option<(Source, Player)>,
     dest: Option<usize>,
     dest_filter: String,
@@ -546,6 +583,8 @@ impl App {
             age: AGE_RANGE,
             results: Vec::new(),
             results_dirty: true,
+            show_outside: false,
+            outside_count: 0,
             selected: None,
             dest: None,
             dest_filter: String::new(),
@@ -887,7 +926,7 @@ impl App {
                 let end = game.contract_end_in(3);
                 (self.end_year, self.end_month, self.end_day) = (end.year, end.month, end.day);
                 if let Some(today) = game.game_date {
-                    let end = next_on(deals::arrival_date(today, self.wait_window), 6, 30);
+                    let end = season_end(deals::arrival_date(today, self.wait_window));
                     self.loan_end = (end.year, end.month, end.day);
                 }
                 self.dest = Some(index);
@@ -952,6 +991,7 @@ impl App {
     fn refresh_results(&mut self) {
         self.results_dirty = false;
         self.results.clear();
+        self.outside_count = 0;
         self.refresh_squad();
         let Some(game) = &self.game else { return };
         let mine = game.managed_team;
@@ -964,7 +1004,11 @@ impl App {
         let q = normal(self.query.trim());
         let mut rows = Vec::new();
         for source in sources {
-            for player in game.roster(source) {
+            let players = match source {
+                Source::Club(_) => game.roster(source).into_iter().map(|p| (p, None)).collect(),
+                Source::Others => game.others(),
+            };
+            for (player, outside_until) in players {
                 let info = self.catalog.get(player.player_id);
                 if !q.is_empty() && !normal(&format!("{} {}", info.name, player.player_id)).contains(&q) {
                     continue;
@@ -972,9 +1016,16 @@ impl App {
                 if !self.passes_filters(&info) {
                     continue;
                 }
-                let club = match source {
-                    Source::Club(i) => game.teams[i].name.clone(),
-                    Source::Others => "No club or national team (check in game)".into(),
+                if outside_until.is_some() {
+                    self.outside_count += 1;
+                    if !self.show_outside {
+                        continue;
+                    }
+                }
+                let club = match (source, outside_until) {
+                    (Source::Club(i), _) => game.teams[i].name.clone(),
+                    (Source::Others, Some(until)) => outside_club(until),
+                    (Source::Others, None) => "No club or national team (check in game)".into(),
                 };
                 let (wage, wage_eur) = if Some(source) == mine.map(Source::Club) {
                     match game.contract_of(&player) {
@@ -984,7 +1035,7 @@ impl App {
                 } else {
                     (String::new(), None)
                 };
-                rows.push(ResultRow { source, player, info, club, wage, wage_eur });
+                rows.push(ResultRow { source, player, info, club, outside_until, wage, wage_eur });
             }
         }
         rows.sort_by_cached_key(|r| normal(&r.info.name));
@@ -1180,6 +1231,12 @@ impl App {
         }
     }
 
+    /// The selected player's contract end when his club is outside the game.
+    fn selected_outside(&self) -> Option<Date> {
+        let (source, player) = self.selected.filter(|(s, _)| *s == Source::Others)?;
+        self.results.iter().find(|r| r.source == source && r.player == player)?.outside_until
+    }
+
     /// Fills fee, salary, contract end and release clause of an incoming
     /// player with normal terms for your club (`suggest_terms`); a player
     /// without a club costs no fee. Without the player's OVR or your squad's
@@ -1191,8 +1248,9 @@ impl App {
             .iter()
             .filter_map(|r| Some((r.info.overall?, r.contract?.annual_eur() as i64, r.contract?.release_units as i64 * 100)))
             .collect();
+        let own_salary = self.game.as_ref().and_then(|g| g.recorded_salary_eur(&player));
         self.fee = "0".into();
-        let Some(terms) = info.overall.and_then(|o| suggest_terms(o, info.age, &squad)) else {
+        let Some(terms) = info.overall.and_then(|o| suggest_terms(o, info.age, own_salary, &squad)) else {
             self.salary.clear();
             self.release.clear();
             self.suggestion = None;
@@ -1273,7 +1331,10 @@ impl App {
                 ));
             }
             if matches!(self.selected, Some((Source::Others, _))) && fee != 0 {
-                lines.push("A player without a club only negotiates his salary in the game. Leave the fee at 0.".into());
+                lines.push(match self.selected_outside() {
+                    Some(_) => "His club isn't in the game, so no club gets a fee. Leave it at 0.".into(),
+                    None => "A player without a club only negotiates his salary in the game. Leave the fee at 0.".into(),
+                });
             }
         } else {
             let contract = self.selected.and_then(|(_, p)| game.contract_of(&p));
@@ -1956,6 +2017,19 @@ impl App {
                 (self.position, self.ovr, self.age) = (None, OVR_RANGE, AGE_RANGE);
                 changed = true;
             }
+            ui.add_space(8.0);
+            let label = match self.outside_count {
+                0 => "Show OTHER players".to_string(),
+                n => format!("Show OTHER players ({})", fmt_int(n as i64)),
+            };
+            let listable = matches!(self.source, SourceFilter::All | SourceFilter::Others);
+            changed |= ui
+                .add_enabled(listable, egui::Checkbox::new(&mut self.show_outside, label))
+                .on_hover_text(
+                    "They play for clubs outside the game. The game shows their club as OTHER and doesn't let you sign them. \
+                     The date is the end of their contract.",
+                )
+                .changed();
             if changed {
                 self.results_dirty = true;
             }
@@ -2032,6 +2106,7 @@ impl App {
 
     fn transfer_form(&mut self, ui: &mut egui::Ui) {
         let game = self.game.as_ref().unwrap();
+        let outside = self.selected_outside();
         let player = match self.selected {
             Some((source, player)) => {
                 let info = self.catalog.get(player.player_id);
@@ -2041,7 +2116,7 @@ impl App {
                     info.position.unwrap_or("-"),
                     info.age.map_or("-".into(), |a| a.to_string()),
                     info.overall.map_or("-".into(), |o| o.to_string()),
-                    game.source_name(source)
+                    outside.map_or_else(|| game.source_name(source), outside_club)
                 )
             }
             None => "Select a player in the table.".into(),
@@ -2057,7 +2132,7 @@ impl App {
         let loan_ends: Vec<(&str, Date)> = game
             .game_date
             .map(|t| deals::arrival_date(t, self.wait_window))
-            .map(|a| vec![("31 Dec", next_on(a, 12, 31)), ("30 Jun", next_on(a, 6, 30))])
+            .map(loan_ends)
             .unwrap_or_default();
         let loan_possible = matches!(mode, Some(Mode::In | Mode::Out)) && !matches!(self.selected, Some((Source::Others, _)));
         let loan = self.is_loan(mode);
@@ -2102,7 +2177,7 @@ impl App {
                 }
                 return;
             }
-            ui.label("Salary per year").on_hover_text("Filled in with a normal salary for your club (see below).");
+            ui.label("Salary per year").on_hover_text("Filled in with a normal salary for him (see below).");
             ui.add_enabled_ui(incoming, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.salary).hint_text("e.g. 1.2m").desired_width(130.0))
             });
@@ -2152,6 +2227,12 @@ impl App {
                     .color(theme::tone_color(ui, Tone::Warn)),
             );
         }
+        if outside.is_some() && mode.is_some() {
+            ui.label(
+                RichText::new("His club isn't in the game, so the game doesn't let you sign him. Signing him here is untested, so check him after loading.")
+                    .color(theme::tone_color(ui, Tone::Warn)),
+            );
+        }
         let info = theme::tone_color(ui, Tone::Info);
         if incoming && !loan {
             ui.label(RichText::new(self.suggestion_text()).color(theme::muted(ui)));
@@ -2170,15 +2251,20 @@ impl App {
         let from_club = matches!(self.selected, Some((Source::Club(_), _)));
         let price = match (t.price_eur, from_club) {
             (Some(p), true) => format!("Fee and release clause {}", self.to_display(p)),
-            (Some(p), false) => format!("No fee (no club), release clause {}", self.to_display(p)),
+            (Some(p), false) => {
+                let why = if self.selected_outside().is_some() { "" } else { " (no club)" };
+                format!("No fee{why}, release clause {}", self.to_display(p))
+            }
             (None, _) => "No fee or release clause (none of them has a clause)".into(),
         };
         let years = if t.years == 1 { "1 year".into() } else { format!("{} years", t.years) };
-        format!(
-            "Suggested from the medians of your {} players with OVR {ovr}. {price}, salary {}/yr, {years}.",
-            t.peers,
-            self.to_display(t.salary_eur)
-        )
+        let salary = self.to_display(t.salary_eur);
+        let rest = if t.own_salary {
+            format!("{years}. Their OVR is too far from his, so the salary of {salary}/yr is his own from the save.")
+        } else {
+            format!("salary {salary}/yr, {years}.")
+        };
+        format!("Suggested from the medians of your {} players with OVR {ovr}. {price}, {rest}", t.peers)
     }
 
     fn squad_tab(&mut self, ui: &mut egui::Ui) {
@@ -2882,17 +2968,52 @@ mod tests {
             (82, 1_500_000, 0),
             (90, 9_000_000, 90_000_000),
         ];
-        let t = suggest_terms(80, Some(24), &squad).unwrap();
-        assert_eq!((t.salary_eur, t.peers, t.ovr_min, t.ovr_max), (1_200_000, 5, 78, 82));
+        let t = suggest_terms(80, Some(24), Some(400_000), &squad).unwrap();
+        assert_eq!((t.salary_eur, t.own_salary), (1_200_000, false), "his own salary isn't needed with players this close");
+        assert_eq!((t.peers, t.ovr_min, t.ovr_max), (5, 78, 82));
         assert_eq!(t.price_eur, Some(25_000_000), "median of the peers' clauses, players without one left out");
         assert_eq!(t.years, 3);
-        assert_eq!(suggest_terms(80, Some(31), &squad).unwrap().years, 2);
-        assert_eq!(suggest_terms(80, Some(34), &squad).unwrap().years, 1);
+        assert_eq!(suggest_terms(80, Some(31), None, &squad).unwrap().years, 2);
+        assert_eq!(suggest_terms(80, Some(34), None, &squad).unwrap().years, 1);
         // One clause among the closest players is still the median of those who have one.
         let few = [(70, 500_000, 0), (71, 600_000, 0), (72, 700_000, 10_400_000)];
-        assert_eq!(suggest_terms(71, None, &few).unwrap().price_eur, Some(10_000_000));
+        assert_eq!(suggest_terms(71, None, None, &few).unwrap().price_eur, Some(10_000_000));
         let none = [(70, 500_000, 0), (71, 600_000, 0)];
-        assert_eq!(suggest_terms(71, None, &none).unwrap().price_eur, None);
-        assert_eq!(suggest_terms(80, None, &[]), None);
+        assert_eq!(suggest_terms(71, None, None, &none).unwrap().price_eur, None);
+        assert_eq!(suggest_terms(80, None, Some(400_000), &[]), None);
+    }
+
+    #[test]
+    fn a_signing_far_from_the_squad_in_ovr_gets_his_own_salary() {
+        // A strong squad; the clauses still stand for the fee.
+        let squad: Vec<(i64, i64, i64)> = (0..12).map(|k| (78 + k, 5_000_000 + k * 1_000_000, 50_000_000)).collect();
+        let t = suggest_terms(64, Some(22), Some(123_400), &squad).unwrap();
+        assert_eq!((t.salary_eur, t.own_salary, t.price_eur), (120_000, true, Some(50_000_000)));
+        // The furthest of the five players decides: 76 has 78 to 82 (6 away), 80 has 78 to 82 (2 away).
+        assert!(suggest_terms(76, None, Some(123_400), &squad).unwrap().own_salary);
+        assert!(!suggest_terms(80, None, Some(123_400), &squad).unwrap().own_salary);
+        assert!(suggest_terms(79, None, Some(123_400), &squad).unwrap().own_salary, "78 to 82 is up to 3 away");
+        // Without a readable salary of his own the squad's stays.
+        let t = suggest_terms(64, None, None, &squad).unwrap();
+        assert_eq!((t.salary_eur, t.own_salary), (7_000_000, false));
+    }
+
+    #[test]
+    fn half_season_loans_are_offered_only_when_the_season_starts() {
+        let date = |y, m, d| Date::new(y, m, d).unwrap();
+        let half = |arrival| loan_ends(arrival).iter().find(|(l, _)| *l == "31 Dec").map(|(_, end)| *end);
+        // The two windows: 1 July and 1 January.
+        assert_eq!(loan_ends(date(2025, 7, 1)), [("31 Dec", date(2025, 12, 31)), ("30 Jun", date(2026, 6, 30))]);
+        assert_eq!(loan_ends(date(2026, 1, 1)), [("30 Jun", date(2026, 6, 30))]);
+        // Next-day arrivals in the other months.
+        assert_eq!(half(date(2025, 6, 1)), Some(date(2025, 12, 31)));
+        assert_eq!(half(date(2025, 9, 30)), Some(date(2025, 12, 31)));
+        for month in [1, 2, 3, 4, 5, 10, 11, 12] {
+            assert_eq!(half(date(2025, month, 1)), None, "month {month}");
+        }
+        // June belongs to the season about to begin.
+        assert_eq!(season_end(date(2025, 5, 31)), date(2025, 6, 30));
+        assert_eq!(season_end(date(2025, 6, 11)), date(2026, 6, 30));
+        assert_eq!(season_end(date(2025, 10, 11)), date(2026, 6, 30));
     }
 }
