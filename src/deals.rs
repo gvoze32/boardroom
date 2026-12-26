@@ -14,7 +14,7 @@
 //! | Pending arrivals | `0xC81870`, 12 bytes | internal id, player id, salary units |
 //! | Season deals | `0xC803E0`, 52 bytes | internal id, player id, six zeros, minus the fee (i32), 1, 0, 0, `0xFFFF` |
 //! | News | `0xBE3360`, 56 bytes | type `0x6E`, internal id, player id, filler, agreement date |
-//! | Negotiation timeline | table + `0x587A4`, 100-byte blocks | see `TIMELINE_OFFSET` |
+//! | Negotiation timeline | table + `0x58740`, 100-byte blocks | see `TIMELINE_OFFSET` |
 //!
 //! The fixed offsets are those of the plain game; Mod Studio saves move them
 //! (`masterleague::Layout`).
@@ -39,15 +39,19 @@
 use std::collections::BTreeSet;
 
 use crate::Error;
-use crate::contracts::{ContractTable, Date, NUMBER_LIMIT, RECORD, words};
+use crate::contracts::{ContractTable, Date, NUMBER_LIMIT, RECORD, SLOTS, words};
 use crate::masterleague::{Layout, Player};
 
 const HEADER_MAGIC: u32 = 0x0007_4574;
-/// Offers start after the 1140 contract slots (offset from contract slot 0).
-pub const OFFERS_OFFSET: usize = 1140 * RECORD;
+/// Offers start after the contract slots (offset from contract slot 0).
+pub const OFFERS_OFFSET: usize = SLOTS * RECORD;
 pub const OFFER_RECORD: usize = 60;
 const MAX_OFFERS: usize = 400;
+/// Offer states (word 2): under negotiation, called off, agreed and waiting
+/// for the arrival date, carried out (a running loan keeps its offer).
+const OFFER_CANCELLED: u32 = 2;
 const OFFER_AGREED: u32 = 4;
+const OFFER_DONE: u32 = 5;
 /// Blank offer row as written by the game.
 pub const BLANK_OFFER: [u32; 15] =
     [0xFFFF, 0xFFFF_FFFF, 0, 0xFFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF, 0xFFFF_FFFF, 0xFFFF, 0, 0, 0, 0xFFFF, 0xFFFF, 0];
@@ -149,6 +153,11 @@ fn is_offer_blank(w: &[u32; 15]) -> bool {
 /// id, so a used row is told apart from a free one by its player id.
 fn is_offer(w: &[u32; 15]) -> bool {
     w[0] & 0xFFFF < NUMBER_LIMIT && w[1] != 0xFFFF_FFFF && w[7] != 0xFFFF_FFFF && w[9] != 0
+}
+
+/// Whether nothing more comes of an offer: called off, or carried out.
+fn offer_over(w: &[u32; 15]) -> bool {
+    matches!(w[2] & 0xFF, OFFER_CANCELLED | OFFER_DONE)
 }
 
 /// Index of the first free entry among `max` entries classified by `entry`
@@ -385,15 +394,34 @@ impl DealTables {
         self.offer_rows(data).iter().any(|w| w[2] & 0xFF == OFFER_AGREED && w[8] == p.internal_id && w[9] == p.player_id)
     }
 
+    /// Reference of the club whose offer for the player is still open: under
+    /// negotiation, or agreed and waiting for its date.
+    pub fn open_offer(&self, data: &[u8], p: &Player) -> Option<u32> {
+        self.offer_rows(data)
+            .iter()
+            .find(|w| !offer_over(w) && w[8] == p.internal_id && w[9] == p.player_id)
+            .map(|w| w[1])
+    }
+
+    /// How many loans to the club `buyer_ref` are agreed and wait for their date.
+    pub fn agreed_loans_to(&self, data: &[u8], buyer_ref: u32) -> usize {
+        let loan = |w: &[u32; 15]| w[2] & 0xFF == OFFER_AGREED && w[1] == buyer_ref && Date::unpack(w[12]).is_some();
+        self.offer_rows(data).iter().filter(|w| loan(w)).count()
+    }
+
     fn refuse_existing_offer(&self, data: &[u8], p: &Player) -> Result<Vec<[u32; 15]>, Error> {
         let offers = self.offer_rows(data);
-        if offers.iter().any(|w| w[8] == p.internal_id && w[9] == p.player_id) {
-            return Err(Error::new(format!(
+        match offers.iter().find(|w| w[8] == p.internal_id && w[9] == p.player_id) {
+            None => Ok(offers),
+            Some(w) if offer_over(w) => Err(Error::new(format!(
+                "The game still lists an earlier deal for player ID {}. Play on in the game until it drops that, then try again.",
+                p.player_id
+            ))),
+            Some(_) => Err(Error::new(format!(
                 "Player ID {} already has an offer in the game. Finish or cancel that negotiation there first.",
                 p.player_id
-            )));
+            ))),
         }
-        Ok(offers)
     }
 
     fn timeline_rounds(number: u32, rounds: &[(u16, Date, Date)]) -> Vec<u8> {

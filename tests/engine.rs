@@ -726,6 +726,52 @@ fn a_leaving_starter_is_replaced_from_the_bench_and_the_buyer_lists_the_new_play
     assert_eq!((plan(&game, 5), plan(&game, 7)), before);
 }
 
+/// The order as a new career has it: the squad first, then the squad indices nobody has.
+fn new_career_plan(squad: &[u8]) -> Vec<u8> {
+    squad.iter().copied().chain(squad.len() as u8..ml::MAX_ROSTER as u8).collect()
+}
+
+#[test]
+fn selling_a_reserve_in_a_new_career_keeps_the_starting_eleven() {
+    let mut data = build_data(false);
+    // Reserve 0 is sold: everyone else's squad index changes.
+    let squad = [19, 4, 5, 13, 18, 9, 16, 1, 11, 7, 8, 10, 6, 0, 14, 17, 12, 15, 2, 3];
+    with_plan(&mut data, MANAGED, &new_career_plan(&squad), [19, 0xFF, 13, 25, 4, 4, 4, 4, 4, 4]);
+    with_plan(&mut data, 7, &new_career_plan(&(0..SQUAD as u8).rev().collect::<Vec<_>>()), [0; 10]);
+    let mut game = open_with(&TempDir::new("plan-new-career"), data);
+    let listed = |game: &MasterLeague, club: usize| -> Vec<u32> {
+        let players = game.roster(Source::Club(club));
+        plan(game, club).0.iter().map_while(|&x| players.get(x as usize)).map(|p| p.player_id).collect()
+    };
+    let (mine, theirs) = (listed(&game, MANAGED), listed(&game, 7));
+    let sold = club_player(MANAGED, 0).player_id;
+    game.transfer(TransferRequest::new(Source::Club(MANAGED), 7, sold)).unwrap();
+    assert_eq!(listed(&game, MANAGED), mine.iter().copied().filter(|&p| p != sold).collect::<Vec<_>>());
+    assert_eq!(listed(&game, 7), theirs.into_iter().chain([sold]).collect::<Vec<_>>(), "listed last at his new club");
+    // The takers follow their players; one the game left past the squad stays past it.
+    assert_eq!(plan(&game, MANAGED).1, [18, 0xFF, 12, 24, 3, 3, 3, 3, 3, 3]);
+}
+
+#[test]
+fn squad_lists_the_game_writes_are_not_reported_as_broken() {
+    let mut data = build_data(false);
+    let squad: Vec<u8> = (0..SQUAD as u8).rev().collect();
+    with_plan(&mut data, 5, &new_career_plan(&squad), [0; 10]);
+    // After a change of the squad: free places, then leftovers of the longer list.
+    let mut trimmed = squad.clone();
+    trimmed.extend([0xFF; 14]);
+    trimmed.extend([25, 24, 23, 22, 21, 20]);
+    with_plan(&mut data, 7, &trimmed, [0; 10]);
+    // A squad player listed after the free places is not on the list the game shows.
+    let mut hidden: Vec<u8> = (0..SQUAD as u8 - 1).collect();
+    hidden.extend([0xFF, SQUAD as u8 - 1]);
+    with_plan(&mut data, 8, &hidden, [0; 10]);
+    let mut game = open_with(&TempDir::new("plan-healthy"), data);
+    assert_eq!(game.squad_order_issues(), [8]);
+    game.repair_squad_orders().unwrap();
+    assert!(game.squad_order_issues().is_empty());
+}
+
 #[test]
 fn a_leaving_goalkeeper_is_replaced_by_the_bench_goalkeeper() {
     let mut data = build_data(false);
@@ -821,6 +867,34 @@ fn free_agents_outside_every_squad_can_be_signed_but_youth_players_are_left_out(
     assert!(others.contains(&national), "national-team players without a club stay listed");
     let op = game.transfer(TransferRequest { source: Source::Others, ..agreed(0, free.player_id) }).unwrap();
     assert!(op.description.contains("deal agreed"), "{}", op.description);
+}
+
+#[test]
+fn a_free_agent_who_joins_another_club_gets_a_contract_there() {
+    let (mut data, [free, .., outside]) = with_unlisted_players();
+    // Club 5 plays by the calendar year: most of its contracts end on 31 January.
+    let mut records = pdb::PlayerDb::locate(&data).unwrap().records;
+    for j in 0..SQUAD - 1 {
+        put_words(&mut records, record_at(club_player(5, j)) + pdb::R_CONTRACT_END, &[date(2027, 1, 31).pack()]);
+    }
+    put_words(&mut records, record_at(free) + pdb::R_SALARY, &[4_321]);
+    data = pdb::PlayerDb::locate(&data).unwrap().splice(&data, &records).unwrap();
+    let mut game = open_with(&TempDir::new("free-agent-elsewhere"), data);
+    let terms = |game: &MasterLeague, p| {
+        let r = rec(game, p);
+        (u32_at(r, pdb::R_SALARY), boardroom::contracts::Date::unpack(u32_at(r, pdb::R_CONTRACT_END)), u32_at(r, pdb::R_JOINED))
+    };
+    // Three seasons, the middle of the one to five the game gives. On 6 August 2025 the end of
+    // January 2026 is too close to count as the first.
+    for (club, end) in [(5, date(2029, 1, 31)), (7, date(2028, 6, 30))] {
+        let op = game.transfer(TransferRequest::new(Source::Others, club, free.player_id)).unwrap();
+        assert!(op.description.contains(&format!("contract until {end}")), "{}", op.description);
+        assert_eq!(terms(&game, free), (4_321, Some(end), date(2025, 8, 6).pack()));
+        game.undo().unwrap();
+    }
+    // A player of a club outside the game has a contract already.
+    game.transfer(TransferRequest::new(Source::Others, 7, outside.player_id)).unwrap();
+    assert_eq!(terms(&game, outside).1, Some(date(2026, 6, 30)));
 }
 
 #[test]
@@ -960,6 +1034,137 @@ fn player_on_loan_is_not_moved() {
     assert!(game.transfer(TransferRequest::new(Source::Club(5), 7, p.player_id)).is_err());
     assert_eq!((game.data == data, game.records == recs), (true, true));
     assert!(game.operations().is_empty());
+}
+
+#[test]
+fn a_player_on_loan_at_another_club_cant_be_signed_or_loaned_from_there() {
+    let mut records = player_records();
+    let p = club_player(5, 1);
+    let o = record_at(p);
+    records[o + pdb::R_FLAGS] |= pdb::FLAG_LOAN;
+    put_words(&mut records, o + pdb::R_FROM_CLUB, &[team_ref(9)]);
+    put_words(&mut records, o + pdb::R_LOAN_END, &[date(2026, 6, 30).pack()]);
+    let mut game = open_with(&TempDir::new("buy-on-loan"), build_data_with_records(false, &records));
+    let (data, recs) = (game.data.clone(), game.records.clone());
+    let named = TransferRequest { name: Some("Pedro".into()), ..agreed(5, p.player_id) };
+    let err = game.transfer(named).unwrap_err().to_string();
+    assert!(err.contains("Pedro is on loan from Club 9 until 30-06-2026"), "{err}");
+    let err = game.loan(loan(5, false, p.player_id, 0, date(2025, 12, 31))).unwrap_err().to_string();
+    assert!(err.contains("is on loan from Club 9"), "{err}");
+    assert_eq!((game.data == data, game.records == recs), (true, true));
+    assert!(game.operations().is_empty());
+}
+
+#[test]
+fn a_player_you_are_signing_cant_be_moved_to_another_club() {
+    let (data, [free, ..]) = with_unlisted_players();
+    let mut game = open_with(&TempDir::new("signed-then-moved"), data);
+    let (bought, loaned) = (club_player(7, 2), club_player(8, 1));
+    game.transfer(agreed(7, bought.player_id)).unwrap();
+    game.loan(loan(8, false, loaned.player_id, 0, date(2025, 12, 31))).unwrap();
+    game.transfer(TransferRequest { source: Source::Others, fee_eur: 0, ..agreed(0, free.player_id) }).unwrap();
+    let (nc, nj) = NEGOTIATING;
+    let (before, recs) = (game.data.clone(), game.records.clone());
+    for (source, p) in [
+        (Source::Club(7), bought),
+        (Source::Club(8), loaned),
+        (Source::Others, free),
+        (Source::Club(nc), club_player(nc, nj)),
+    ] {
+        let err = game.transfer(TransferRequest::new(source, 10, p.player_id)).unwrap_err().to_string();
+        assert!(err.contains("negotiation or deal"), "{err}");
+    }
+    assert_eq!((game.data == before, game.records == recs), (true, true));
+    // Without the deal he can move.
+    game.cancel(0).unwrap();
+    game.transfer(TransferRequest::new(Source::Club(7), 10, bought.player_id)).unwrap();
+}
+
+#[test]
+fn the_club_that_wants_your_player_is_known() {
+    let (wanted, done) = (club_player(MANAGED, 4), club_player(MANAGED, 5));
+    let mut data = build_data(false);
+    for (k, player, buyer, state) in [(1, wanted, 7, 1), (2, done, 8, 5)] {
+        let mut offer = negotiation_offer(player, MANAGED);
+        (offer[0], offer[1], offer[2]) = (NEGOTIATION_INDEX + k, team_ref(buyer), state);
+        put_words(&mut data, FIRST_ROW + deals::OFFERS_OFFSET + k as usize * deals::OFFER_RECORD, &offer);
+    }
+    let game = open_with(&TempDir::new("wanted"), data);
+    assert_eq!(game.club_with_open_offer(&wanted), Some(7));
+    assert_eq!(game.club_with_open_offer(&done), None, "carried out already");
+    assert_eq!(game.club_with_open_offer(&club_player(MANAGED, 6)), None);
+}
+
+/// `build_data` with free rows in the game's lists for `deals` more deals.
+fn with_room_for(deals: usize) -> Vec<u8> {
+    let mut data = build_data(false);
+    for k in 8..8 + deals {
+        put_words(&mut data, FIRST_ROW + deals::OFFERS_OFFSET + k * deals::OFFER_RECORD, &deals::BLANK_OFFER);
+        let at = FIRST_ROW + deals::AGREED_OFFSET + k * deals::AGREED_ENTRY;
+        data[at..at + 6].fill(0xFF);
+        put_words(&mut data, deals::PENDING_ARRIVALS + k * deals::PENDING_ENTRY, &[0xFFFF, 0, 0]);
+        put_words(&mut data, deals::SEASON_DEALS + k * deals::DEAL_ENTRY, &[0xFFFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFFFF]);
+        put_words(&mut data, deals::NEWS + k * deals::NEWS_ROW, &deals::BLANK_NEWS);
+    }
+    data
+}
+
+#[test]
+fn more_than_twelve_players_can_be_signed_before_saving() {
+    let dir = TempDir::new("many-signings");
+    let mut game = open_with(&dir, with_room_for(12));
+    // The contract list has 20 free rows; the squad list has room for 20 as well.
+    for club in 20..34 {
+        let req = TransferRequest { fee_eur: 0, ..agreed(club, club_player(club, 1).player_id) };
+        game.transfer(req).unwrap_or_else(|e| panic!("signing {}: {e}", club - 19));
+    }
+    game.write(None).unwrap();
+    let mut again = MasterLeague::open(&game.path).unwrap();
+    again.set_managed_team(MANAGED).unwrap();
+    assert_eq!((again.contract_count(), again.agreed_arrivals()), (SQUAD, 14));
+}
+
+#[test]
+fn agreed_deals_cant_take_the_squad_past_forty() {
+    let mut data = build_data(false);
+    // 18 more players in the squad (no contracts: only the squad's size matters here).
+    let base = ml::TABLE_START + MANAGED * ml::RECORD_SIZE;
+    for j in SQUAD..38 {
+        put_words(&mut data, base + ml::ROSTER_OFFSET + 8 * j, &[60_000 + j as u32, 990_000 + j as u32]);
+        put_words(&mut data, base + ml::NUMBERS_OFFSET + 2 * (j & !1), &[(41 + (j & !1) as u32) | (42 + (j & !1) as u32) << 16]);
+    }
+    data[base + ml::COUNT_OFFSET..][..2].copy_from_slice(&(0x8000u16 | 38).to_le_bytes());
+    let mut game = open_with(&TempDir::new("squad-cap"), data);
+    assert_eq!(game.agreed_arrivals(), 0, "the open negotiation is no arrival");
+    game.transfer(TransferRequest { fee_eur: 0, ..agreed(7, club_player(7, 2).player_id) }).unwrap();
+    game.loan(loan(8, false, club_player(8, 1).player_id, 0, date(2025, 12, 31))).unwrap();
+    assert_eq!(game.agreed_arrivals(), 2);
+    let before = game.data.clone();
+    let third = club_player(9, 1).player_id;
+    for err in [
+        game.transfer(TransferRequest { fee_eur: 0, ..agreed(9, third) }).unwrap_err(),
+        game.loan(loan(9, false, third, 0, date(2025, 12, 31))).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("38 players and 2 more on the way"), "{err}");
+    }
+    assert_eq!(game.data, before);
+}
+
+#[test]
+fn a_fee_the_game_cant_store_is_refused() {
+    let mut game = open(&TempDir::new("huge-fee"));
+    let before = game.data.clone();
+    let req = TransferRequest { fee_eur: 250_000_000_000, use_transfer_budget: false, ..agreed(7, club_player(7, 2).player_id) };
+    assert!(game.transfer(req).unwrap_err().to_string().contains("fee is too high"));
+    assert_eq!(game.data, before);
+}
+
+#[test]
+fn one_odd_contract_doesnt_set_the_suggested_end() {
+    let mut data = build_data(false);
+    put_words(&mut data, FIRST_ROW + 4 * 11, &[date(2027, 3, 17).pack()]);
+    let game = open_with(&TempDir::new("odd-end"), data);
+    assert_eq!(game.contract_end_in(3), date(2028, 8, 31));
 }
 
 #[test]
@@ -1195,6 +1400,46 @@ fn write_backs_up_and_reloads() {
     let diff: Vec<usize> = (0..base.len()).filter(|&i| base[i] != again.data[i]).collect();
     assert!(!diff.is_empty() && diff.iter().all(|&i| (ml::FL26_FINANCE..ml::FL26_FINANCE + 4).contains(&i)));
     assert!(game.history.is_empty());
+}
+
+#[test]
+fn a_save_the_game_wrote_since_is_not_overwritten_unasked() {
+    let dir = TempDir::new("newer-file");
+    let mut game = open(&dir);
+    game.set_finances(80_000_000, 20_000_000).unwrap();
+    assert!(!game.changed_on_disk());
+    // The career goes on and is saved in the game.
+    let mut played_on = build_data(false);
+    put_words(&mut played_on, ml::FL26_FINANCE, &[123_456]);
+    write_save(&game.path, played_on);
+    let newer = std::fs::read(&game.path).unwrap();
+    assert!(game.changed_on_disk());
+    assert!(game.write(None).unwrap_err().to_string().contains("changed since you opened it"));
+    assert_eq!(std::fs::read(&game.path).unwrap(), newer);
+    assert_eq!(game.operations().len(), 1, "the changes are still there");
+    // A copy under another name is always possible.
+    game.write(Some(&dir.0.join("ML00000002"))).unwrap();
+    // Asked for, the newer file goes to the backups.
+    let (_, backup) = game.write_over_newer().unwrap();
+    assert_eq!(std::fs::read(backup.unwrap()).unwrap(), newer);
+    assert_eq!(MasterLeague::open(&game.path).unwrap().finances().unwrap().transfer_eur, 80_000_000);
+}
+
+#[test]
+fn saving_twice_doesnt_take_its_own_file_for_a_newer_one() {
+    let dir = TempDir::new("save-twice");
+    let mut game = open(&dir);
+    for budget in [80_000_000, 90_000_000] {
+        game.set_finances(budget, 20_000_000).unwrap();
+        game.write(None).unwrap();
+        assert!(!game.changed_on_disk());
+    }
+    // A file that is gone is no newer career: saving writes it again.
+    std::fs::remove_file(&game.path).unwrap();
+    game.set_finances(70_000_000, 20_000_000).unwrap();
+    assert!(!game.changed_on_disk());
+    game.write(None).unwrap();
+    assert!(game.path.exists());
 }
 
 #[test]

@@ -80,8 +80,8 @@ fn read_utf(data: &[u8], offset: usize) -> Result<Vec<Row>, Error> {
     let number_columns = be_u16(table, 16) as usize;
     let row_length = be_u16(table, 18) as usize;
     let number_rows = be_u32(table, 20) as usize;
-    if rows_offset > table.len() || strings_offset > table.len() || data_offset > table.len() {
-        return Err(Error::new("@UTF section offset exceeds table size"));
+    if [rows_offset, strings_offset, data_offset, number_rows].iter().any(|&n| n > table.len()) {
+        return Err(Error::new("@UTF section offset or row count exceeds table size"));
     }
 
     let read_value = |at: usize, content_type: u8| -> Result<(Value, usize), Error> {
@@ -170,7 +170,7 @@ fn parse_mode5_toc_rows(data: &[u8], toc_offset: usize) -> Result<Vec<Row>, Erro
     let strings_offset = be_u32(table, 4) as usize;
     let (number_columns, row_length) = (be_u16(table, 16), be_u16(table, 18));
     let number_rows = be_u32(table, 20) as usize;
-    if (number_columns, row_length) != (8, 32) {
+    if (number_columns, row_length) != (8, 32) || number_rows > table.len() {
         return Err(Error::new("Unsupported protected CPK TOC shape"));
     }
     let mut rows = Vec::with_capacity(number_rows);
@@ -232,11 +232,95 @@ pub fn read_member<'a>(data: &'a [u8], member: &str) -> Result<Option<&'a [u8]>,
         .and_then(Value::int)
         .or_else(|| row.get("ExtractSize").and_then(Value::int))
         .unwrap_or(0) as usize;
-    for start in [file_offset + content_offset, file_offset + CPK_DATA_BASE, file_offset + toc_offset as u64] {
-        let start = start as usize;
-        if start + size <= data.len() {
-            return Ok(Some(&data[start..start + size]));
+    for base in [content_offset, CPK_DATA_BASE, toc_offset as u64] {
+        // A damaged archive can hold any number here.
+        let start = file_offset.checked_add(base).and_then(|s| usize::try_from(s).ok());
+        if let Some(payload) = start.and_then(|s| data.get(s..s.checked_add(size)?)) {
+            return Ok(Some(payload));
         }
     }
     Err(Error::new(format!("CPK payload offset 0x{file_offset:X} and size {size} exceed archive bounds")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    enum Cell {
+        Int(u64),
+        Text(&'static str),
+    }
+    use Cell::{Int, Text};
+
+    /// An `@UTF` table with one row.
+    fn utf(cells: &[(&str, Cell)]) -> Vec<u8> {
+        let mut strings = vec![0u8];
+        let mut string_at = |s: &str| {
+            let at = strings.len() as u32;
+            strings.extend(s.bytes());
+            strings.push(0);
+            at.to_be_bytes()
+        };
+        let (mut columns, mut row) = (Vec::new(), Vec::new());
+        for (name, cell) in cells {
+            let kind = match cell {
+                Int(value) => {
+                    row.extend(value.to_be_bytes());
+                    6
+                }
+                Text(value) => {
+                    row.extend(string_at(value));
+                    10
+                }
+            };
+            columns.push(0x50 | kind);
+            columns.extend(string_at(name));
+        }
+        let rows_at = 24 + columns.len();
+        let strings_at = rows_at + row.len();
+        let size = strings_at + strings.len();
+        let mut out = b"@UTF".to_vec();
+        out.extend([size, rows_at, strings_at, size, 0].iter().flat_map(|&v| (v as u32).to_be_bytes()));
+        out.extend([cells.len(), row.len()].iter().flat_map(|&v| (v as u16).to_be_bytes()));
+        out.extend(1u32.to_be_bytes());
+        out.extend(columns);
+        out.extend(row);
+        out.extend(strings);
+        out
+    }
+
+    /// An archive with `payload` as its Player.bin, listed at `offset` from the content.
+    fn archive(offset: u64, payload: &[u8]) -> Vec<u8> {
+        let header = utf(&[("ContentOffset", Int(CPK_DATA_BASE)), ("TocOffset", Int(0x400))]);
+        let toc = utf(&[
+            ("DirName", Text("common/etc/pesdb")),
+            ("FileName", Text("Player.bin")),
+            ("FileSize", Int(payload.len() as u64)),
+            ("FileOffset", Int(offset)),
+        ]);
+        let mut out = [b"CPK ".as_slice(), &[0; 12], &header].concat();
+        out.resize(0x400, 0);
+        out.extend([b"TOC ".as_slice(), &[0; 12], &toc].concat());
+        out.resize(CPK_DATA_BASE as usize, 0);
+        out.extend(payload);
+        out
+    }
+
+    #[test]
+    fn a_file_is_read_from_the_archive() {
+        let data = archive(0, b"players");
+        assert_eq!(read_member(&data, PLAYER_BIN_MEMBER).unwrap(), Some(b"players".as_slice()));
+        assert_eq!(read_member(&data, "common/other.bin").unwrap(), None);
+    }
+
+    #[test]
+    fn damaged_numbers_are_an_error() {
+        for offset in [1 << 40, u64::MAX - 0x400, u64::MAX] {
+            assert!(read_member(&archive(offset, b"players"), PLAYER_BIN_MEMBER).is_err(), "offset {offset:#x}");
+        }
+        // Far more rows than the table has bytes.
+        let mut data = archive(0, b"players");
+        data[16 + 8 + 20..16 + 8 + 24].fill(0xFF);
+        assert!(read_member(&data, PLAYER_BIN_MEMBER).is_err());
+    }
 }

@@ -139,7 +139,8 @@ fn run(graphics: Graphics, start: Arc<Start>) -> Result<(), String> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("Boardroom v{}", env!("CARGO_PKG_VERSION")))
         .with_inner_size([1280.0, 900.0])
-        .with_min_inner_size([980.0, 680.0]);
+        // A Full HD laptop at 150% scaling has 1280 x 640 points left for it.
+        .with_min_inner_size([980.0, 600.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
         viewport = viewport.with_icon(icon);
     }

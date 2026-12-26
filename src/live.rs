@@ -1,6 +1,7 @@
-//! Writing changes into the running game: budget, manager name, league
-//! results and contract renewals reach a Master League that is loaded in the
-//! game, without going back to the main menu and loading the save again.
+//! Writing changes into the running game: budget, manager name, contract
+//! renewals and your club's transfers and loans reach a Master League that is
+//! loaded in the game, without going back to the main menu and loading the
+//! save again.
 //!
 //! What the game keeps in memory (measured by The Gaffer on FL26, FL Mod
 //! Studio and FL27; same exe layout in all three):

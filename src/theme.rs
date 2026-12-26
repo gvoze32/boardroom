@@ -4,7 +4,7 @@
 
 use eframe::egui::{
     self, Atom, Button, Color32, CornerRadius, FontFamily, FontId, Frame, IdSalt, Margin, Pos2, Rect, Response, RichText, Sense,
-    Shape, Stroke, Theme, Ui, Vec2, vec2,
+    Shape, Stroke, TextWrapMode, Theme, Ui, Vec2, vec2,
 };
 
 const ACCENT_LIGHT: Color32 = Color32::from_rgb(0x12, 0x7A, 0x5C);
@@ -176,6 +176,8 @@ pub fn callout(ui: &mut Ui, tone: Tone, add: impl FnOnce(&mut Ui)) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                // A row doesn't wrap by itself, and a long message would be cut off.
+                ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
                 icon(ui, tone, color, 18.0);
                 add(ui);
             });
@@ -198,6 +200,19 @@ pub fn section_title(ui: &mut Ui, title: &str) {
         ui.painter().rect_filled(rect, CornerRadius::same(2), accent(ui));
         ui.label(RichText::new(title).strong().size(17.0));
     });
+}
+
+/// Title of a table column that sorts the table; an arrow shows the order
+/// when it is this column's (`Some(true)` = highest first).
+pub fn sort_title(ui: &mut Ui, title: &str, order: Option<bool>) {
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.strong(title);
+    if let Some(down) = order {
+        let (rect, _) = ui.allocate_exact_size(vec2(8.0, 6.0), Sense::hover());
+        let (base, tip) = if down { (rect.top(), rect.bottom()) } else { (rect.bottom(), rect.top()) };
+        let points = vec![Pos2::new(rect.left(), base), Pos2::new(rect.right(), base), Pos2::new(rect.center().x, tip)];
+        ui.painter().add(Shape::convex_polygon(points, accent(ui), Stroke::NONE));
+    }
 }
 
 /// A `size`-square glyph drawn from shapes.

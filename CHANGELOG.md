@@ -2,6 +2,49 @@
 
 Each release on GitHub shows the section for its version.
 
+## v0.7.0
+
+### Added
+- Click a column title to sort the players, for example by OVR, age, salary or contract end. A second click turns the
+  order around.
+- Boardroom asks before it closes when you have unsaved changes, or when the running game still has deals to complete.
+- When you saved in the game after opening the save here, Boardroom tells you and offers to open it again. It asks
+  before it saves over the newer career, and that one goes to the backup folder.
+- A budget or manager name you typed but didn't apply shows "Not applied yet".
+- A deal that takes a budget below zero is shown as a warning. So is selling a player another club has an open offer
+  for in the game.
+- The line above the tabs also counts the players on their way to you, such as "33/40 players, 1 on the way".
+- Names with special letters are found without them: "odegaard" finds Ødegaard. In the club lists, Enter picks the
+  first club found.
+
+### Changed
+- You can type amounts with commas or dots: 12,500,000, 12.500.000, 12.5m and 12,5m all work. Before, 12,5m became
+  125 million. When an amount could mean two things, like 12,5 without an m, Boardroom asks you to check it.
+- What you typed keeps its value when you change the currency. Before, the number stayed and meant another amount.
+- When you pick one of your own players, no club and no fee are filled in. Before, it was the first club of the list.
+- Boardroom fits smaller windows, such as on a laptop with 150% scaling. Before, the player table could disappear and
+  buttons overlapped.
+
+### Fixed
+- In a new career, selling or releasing a player no longer mixes up the line-up of the club he leaves. Before, the
+  whole starting eleven could change. If you did that with v0.6.0 or older, check your line-up in the game once.
+- In a new career, Boardroom no longer reports hundreds of clubs with broken squad lists. Those lists were fine.
+- You can sign players until your squad has 40, the ones on their way included. Before, Boardroom said that the
+  contract list was full after 12 signings. It also let you go past 40, where the game can lose a player.
+- A player who is on loan can't be bought or loaned until his loan ends, and a player you are already signing can't be
+  moved to another club.
+- A free agent you send to another club gets a contract there.
+- Clicking a player's name selects him. Before, only a click next to the text worked.
+- Moves between two other clubs can't be written into the running game. Boardroom now says so, instead of showing an
+  error about a contract.
+- The player, club and amounts you entered for one save are cleared when you open another.
+- When your transfer budget is below zero, you can change your budgets.
+- An EDIT file that can't be read no longer keeps you in the setup, and a wrong game folder is no longer remembered.
+- A damaged file in the game folder shows an error. Before, Boardroom could wait for it forever.
+- Players without a name in the game folder keep the name Boardroom knows, instead of becoming "ID 12345".
+- One contract with an odd end date no longer decides when new contracts end.
+- The league table shows "–" as the position before the first match, instead of a huge number.
+
 ## v0.6.0
 
 ### Added

@@ -43,6 +43,7 @@ pub struct PlayerInfo {
 
 #[derive(Clone, Default)]
 pub struct PlayerCatalog {
+    /// The name is empty when no source has one; `get` shows the ID then.
     pub players: HashMap<u32, PlayerInfo>,
     pub sources: Vec<String>,
 }
@@ -85,16 +86,15 @@ fn decompress_wesys(raw: &[u8]) -> Result<Vec<u8>, Error> {
 
 impl PlayerCatalog {
     pub fn get(&self, player_id: u32) -> PlayerInfo {
-        self.players.get(&player_id).cloned().unwrap_or_else(|| PlayerInfo {
-            player_id,
-            name: format!("ID {player_id}"),
-            position: None,
-            age: None,
-            overall: None,
-        })
+        let unknown = || PlayerInfo { player_id, name: String::new(), position: None, age: None, overall: None };
+        let mut info = self.players.get(&player_id).cloned().unwrap_or_else(unknown);
+        if info.name.is_empty() {
+            info.name = format!("ID {player_id}");
+        }
+        info
     }
 
-    /// Later sources win field by field; missing fields keep earlier values.
+    /// Later sources win field by field; missing fields, also an empty name, keep earlier values.
     fn add(&mut self, info: PlayerInfo) {
         match self.players.get_mut(&info.player_id) {
             None => {
@@ -132,11 +132,10 @@ impl PlayerCatalog {
             if pid == 0 {
                 continue;
             }
-            let name = text(&data, base + PLAYERBIN_NAME_OFFSET);
             let abilities = decode_playerbin_record(&data, base);
             self.add(PlayerInfo {
                 player_id: pid,
-                name: if name.is_empty() { format!("ID {pid}") } else { name },
+                name: text(&data, base + PLAYERBIN_NAME_OFFSET),
                 position: abilities.as_ref().map(|a| POSITION_NAMES[a.registered_position]),
                 age: Some((data[base + PLAYERBIN_AGE_OFFSET] & 0x3F) as u32 + 15),
                 overall: abilities.map(|a| a.overall()),
@@ -203,12 +202,11 @@ impl PlayerCatalog {
             if pid == 0 {
                 continue;
             }
-            let player_name = text(data, base + EDIT_NAME_OFFSET);
             let age = ((u16_at(data, base + EDIT_AGE_FIELD) >> 7) & 0x3F) as u32;
             let abilities = decode_edit_player(data, base);
             self.add(PlayerInfo {
                 player_id: pid,
-                name: if player_name.is_empty() { format!("ID {pid}") } else { player_name },
+                name: text(data, base + EDIT_NAME_OFFSET),
                 position: abilities.as_ref().map(|a| POSITION_NAMES[a.registered_position]),
                 age: (age != 0).then_some(age),
                 overall: abilities.map(|a| a.overall()),
@@ -238,10 +236,9 @@ impl PlayerCatalog {
             // A regen takes the ID of a retired player, and the game shows him
             // under that player's name unless a mod renames regens, so the
             // loaded name stays.
-            let name = if self.players.contains_key(&pid) { String::new() } else { format!("ID {pid}") };
             self.add(PlayerInfo {
                 player_id: pid,
-                name,
+                name: String::new(),
                 position: abilities.as_ref().map(|a| POSITION_NAMES[a.registered_position]),
                 age,
                 overall: abilities.map(|a| a.overall()),
@@ -367,6 +364,23 @@ mod tests {
         let mut c = PlayerCatalog::default();
         c.add(PlayerInfo { player_id: pid, name: name.into(), position: None, age: Some(age), overall: None });
         c
+    }
+
+    #[test]
+    fn a_record_without_a_name_keeps_the_known_one() {
+        // A game database that lists player 7 without a name, and one nobody knows.
+        let mut data = vec![0u8; 2 * PLAYERBIN_RECORD_SIZE];
+        for (k, pid) in [7u32, 8].into_iter().enumerate() {
+            let at = k * PLAYERBIN_RECORD_SIZE + PLAYERBIN_ID_OFFSET;
+            data[at..at + 4].copy_from_slice(&pid.to_le_bytes());
+        }
+        let mut game = PlayerCatalog::default();
+        assert_eq!(game.load_playerbin(&data, "test").unwrap(), 2);
+        let mut c = known(7, "Known Name", 30);
+        c.merge(game);
+        assert_eq!((c.get(7).name.as_str(), c.get(7).age), ("Known Name", Some(15)), "only the name stays");
+        assert_eq!(c.get(8).name, "ID 8");
+        assert_eq!(c.get(9).name, "ID 9");
     }
 
     #[test]

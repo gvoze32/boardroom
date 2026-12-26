@@ -271,6 +271,20 @@ fn transfers_and_loans_go_to_the_game_as_deals() {
 }
 
 #[test]
+fn moves_between_other_clubs_are_not_written_into_the_running_game() {
+    let dir = TempDir::new("live-others");
+    // Their contracts aren't in the save's contract list, so the game can't be told what to agree.
+    let mut save = open(&dir);
+    save.transfer(TransferRequest::new(Source::Club(5), 7, club_player(5, 0).player_id)).unwrap();
+    let refused = save.live_plan().unwrap_err().to_string();
+    assert!(refused.contains("Moves between other clubs"), "{refused}");
+    save.undo().unwrap();
+    save.transfer(TransferRequest::new(Source::Others, 7, 900_000)).unwrap();
+    let refused = save.live_plan().unwrap_err().to_string();
+    assert!(refused.contains("Moves between other clubs"), "{refused}");
+}
+
+#[test]
 fn releases_are_not_written_into_the_running_game() {
     let dir = TempDir::new("live-release");
     let mut save = open(&dir);

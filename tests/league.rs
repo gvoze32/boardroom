@@ -189,3 +189,15 @@ fn matches_numbered_from_a_later_index_are_found() {
     game.set_league_win(1000 + AWAY_LOSS, 4, 3).unwrap();
     assert_eq!(score_word(&game, AWAY_LOSS), 3 | 4 << 24);
 }
+
+#[test]
+fn cancelling_a_score_in_between_keeps_the_last_one() {
+    let dir = TempDir::new("league-cancel");
+    let mut game = league_save(&dir, table_before());
+    for (ours, theirs) in [(2, 1), (1, 0), (2, 1)] {
+        game.set_league_win(AWAY_LOSS, ours, theirs).unwrap();
+    }
+    // Without the 1-0 the match is a 2-1 win already, as the last change asks for.
+    game.cancel(1).unwrap();
+    assert_eq!(game.league().unwrap().fixtures[1].goals_of(team_ref(MANAGED)), (2, 1));
+}

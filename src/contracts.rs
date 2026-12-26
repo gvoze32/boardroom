@@ -15,11 +15,12 @@
 //! | w7   | internal id (same as in the club roster pair); low 16 bits 0xFFFF for players past the first 65,535 (FL Mod Studio worlds) |
 //! | w8   | player id |
 //! | w9   | annual salary, units of 100 EUR |
-//! | w10  | player value at signing, units of 100 EUR (equals the fee for some signings) |
+//! | w10  | release clause, units of 100 EUR; 0 = none |
 //! | w11  | contract end, packed `year \| month << 16 \| day << 24` |
 //!
-//! Rows are contiguous; the first blank row ends the table. The game leaves
-//! stale bytes in the unused high halves, so only the documented bits are checked.
+//! Rows are contiguous; the first blank row ends the list, in a table of 1140
+//! rows. The game leaves stale bytes in the unused high halves, so only the
+//! documented bits are checked.
 //! Detection fails closed: weak or ambiguous evidence returns an error and
 //! nothing is edited. Rows are always re-read from the data buffer, so undo
 //! through the engine journal keeps this view consistent.
@@ -34,7 +35,11 @@ pub const RECORD: usize = 48;
 pub const SALARY_UNIT: u64 = 100;
 pub const STATUS_CONTRACTED: u8 = 5;
 pub const STATUS_AGREED: u8 = 4;
+/// Rows the game keeps room for: used and blank ones are 1140 together in
+/// every sample save, and the offers list follows right after.
+pub const SLOTS: usize = 1140;
 const MAX_WALK: usize = 400;
+/// Blank rows that must follow the last used one for the list to be trusted.
 const MAX_TRAILING_BLANKS: usize = 12;
 const NO_INDEX: u32 = 0xFFFF;
 /// Contract indexes and offer ids are 16-bit numbers that grow through a
@@ -200,6 +205,7 @@ fn contract_at(data: &[u8], off: usize) -> Option<Contract> {
 #[derive(Clone, Debug)]
 pub struct ContractTable {
     pub first: usize,
+    /// Rows the list can hold, the free ones included.
     pub slots: usize,
     /// Club reference word (w1) of the managed club's contracts.
     pub team_ref: u32,
@@ -271,6 +277,10 @@ impl ContractTable {
         }
         if blanks == 0 {
             return Err(Error::new("No free contract slot. The list is full or wasn't recognised."));
+        }
+        // The rest of the free rows, all of them for new signings.
+        while slots < SLOTS && is_blank(words(data, first + slots * RECORD)) {
+            slots += 1;
         }
         let mut refs: HashMap<u32, usize> = HashMap::new();
         for (off, _) in anchors {

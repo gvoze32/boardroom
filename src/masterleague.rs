@@ -25,11 +25,14 @@
 //!   the game keeps the same id and name in two more places (a second coach
 //!   record and a copy in the career state), and a rename writes all of them.
 //!   The coach record is also the club's Game Plan: at +0x220 the squad
-//!   order, one squad index per place (starting XI first, then the bench,
-//!   0xFF after the last), and at +0x248 the captain and set-piece takers
-//!   (squad indices, 0xFF = none). The game shows a player missing from the
-//!   order as "---" in the Squad List. The record moves with the coach, so a
-//!   club's is the one its handle names (measured by The Gaffer, pc513v).
+//!   order, 40 places with one squad index each (starting XI first, then the
+//!   bench), and at +0x248 the captain and set-piece takers (squad indices,
+//!   0xFF = none). Only the first places, as many as the squad has players,
+//!   count: a new career fills the others with the indices nobody has, and
+//!   the game puts 0xFF there when the squad changes. The game shows a player
+//!   missing from the order as "---" in the Squad List. The record moves with
+//!   the coach, so a club's is the one its handle names (measured by The
+//!   Gaffer, pc513v).
 //! * "My Team" list of the managed club at 0xB7F8BC: 16-byte rows
 //!   `(internal id, player id, x, flag)`, flag 0xC0 in the squad, 0xC1 just
 //!   arrived, 0xC2 on loan, 0xC3 left; free rows are `(0xFFFF, 0, 0, 0xC7)`.
@@ -54,6 +57,7 @@
 //! saving can prove that nothing outside the journal changed.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -99,6 +103,12 @@ const PLAN_TAKER_COUNT: usize = 10;
 const STARTING_XI: usize = 11;
 /// Unused place in the squad order or taker list.
 const PLAN_NONE: u8 = 0xFF;
+/// Seasons a free agent signs for when the editor moves him to another club.
+/// The game gives one to five; most often three (309 signings in two pairs of saves).
+const FREE_AGENT_SEASONS: u16 = 3;
+/// A contract end closer than this many months isn't the first one the game
+/// gives: in August a club whose contracts end in January skips the next January.
+const FIRST_END_MONTHS: u32 = 7;
 /// Lowest transfer budget a save is believed to hold (−500 million EUR).
 const MIN_TRANSFER_UNITS: i32 = -5_000_000;
 /// Club record: `0xFFFF_FFF5` here marks the club the user manages.
@@ -132,6 +142,8 @@ pub const NATIONAL_FIRST: [&str; 4] = ["ALB", "AND", "ARM", "AUT"];
 const NATIONAL_FIRST_NAMES: [&str; 4] = ["albania", "andorra", "armenia", "austria"];
 /// Backups of overwritten saves, next to the save.
 pub const BACKUP_DIR: &str = "Boardroom_backup";
+/// Bytes at the start of a save file that tell its content (`MasterLeague::on_disk`).
+const HEADERS: usize = crypto::ENC_HEADER_SIZE + crypto::FILE_HEADER_SIZE;
 
 /// Club table capacity of the plain game.
 pub const PLAIN_TEAMS: usize = 750;
@@ -315,6 +327,14 @@ pub fn eur_to_units(eur: i64) -> i64 {
     div_round_even(eur, MONEY_UNIT)
 }
 
+/// A transfer or loan fee in the game's units (€100), which it stores signed.
+fn fee_units(eur: i64) -> Result<u32, Error> {
+    u32::try_from(eur_to_units(eur))
+        .ok()
+        .filter(|u| *u < 0x8000_0000)
+        .ok_or_else(|| Error::new("The fee is too high for the game."))
+}
+
 /// A release clause in the contract's units (€100); 0 = no clause.
 fn release_units(eur: i64) -> Result<u32, Error> {
     u32::try_from(eur_to_units(eur))
@@ -351,6 +371,29 @@ fn no_date(word: u32) -> bool {
     word == 0xFFFF || word == 0xFFFF_FFFF
 }
 
+/// The day of the year most contracts end on, as (month, day).
+fn usual_end_day(ends: impl Iterator<Item = Date>) -> Option<(u8, u8)> {
+    let mut days: BTreeMap<(u8, u8), usize> = BTreeMap::new();
+    for end in ends {
+        *days.entry((end.month, end.day)).or_default() += 1;
+    }
+    days.into_iter().max_by_key(|&(_, n)| n).map(|(day, _)| day)
+}
+
+/// Put `bytes` in the place of `target`, through a file next to it that is
+/// complete on the disk first: a crash leaves the old file or the new one,
+/// never half of one. When it fails, that file is removed again.
+fn replace_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = target.to_path_buf().into_os_string();
+    tmp.push(".tmp");
+    let written = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()));
+    let replaced = written.and_then(|()| std::fs::rename(&tmp, target));
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    replaced
+}
+
 /// The contract end in a player record, when it is a date.
 fn contract_end(record: &[u8]) -> Option<Date> {
     Date::unpack(u32_at(record, playerdb::R_CONTRACT_END)).filter(|d| (2000..=2150).contains(&d.year))
@@ -371,6 +414,9 @@ fn text_at(data: &[u8], off: usize, size: usize) -> String {
 
 pub struct MasterLeague {
     pub path: PathBuf,
+    /// Encryption and file header of the save file as opened or last written
+    /// here. They hold the digests of every block, so they change with any content.
+    on_disk: Vec<u8>,
     save: crypto::SaveFile,
     pub game: String,
     pub data: Vec<u8>,
@@ -427,6 +473,7 @@ impl MasterLeague {
         }
         let mut game = MasterLeague {
             path,
+            on_disk: blob[..HEADERS].to_vec(),
             game: save.game_version(),
             data: save.data.clone(),
             save,
@@ -968,8 +1015,8 @@ impl MasterLeague {
         Ok(target.description)
     }
 
-    /// Do a change again from its request. A contract, budget or manager name
-    /// that is already as requested needs no change.
+    /// Do a change again from its request. A contract, budget, manager name or
+    /// score that is already as requested needs no change.
     fn replay(&mut self, redo: &Redo) -> Result<(), Error> {
         match redo.clone() {
             Redo::Transfer(req) => self.transfer(req).map(|_| ()),
@@ -1000,7 +1047,14 @@ impl MasterLeague {
                 }
                 self.set_manager_name(&name).map(|_| ())
             }
-            Redo::LeagueWin { index, our_goals, their_goals } => self.set_league_win(index, our_goals, their_goals).map(|_| ()),
+            Redo::LeagueWin { index, our_goals, their_goals } => {
+                let view = self.league()?;
+                let now = view.fixtures.iter().find(|f| f.index == index).map(|f| f.goals_of(view.club));
+                if now == Some((our_goals, their_goals)) {
+                    return Ok(());
+                }
+                self.set_league_win(index, our_goals, their_goals).map(|_| ())
+            }
             Redo::RepairOrders => {
                 if self.squad_order_issues().is_empty() {
                     return Ok(());
@@ -1028,12 +1082,17 @@ impl MasterLeague {
         if pending.is_empty() {
             return Err(Error::new("There are no new changes to write into the game."));
         }
-        let is_deal = |r: &Redo| matches!(r, Redo::Transfer(_) | Redo::Loan(_));
-        let supported = |r: &Redo| matches!(r, Redo::Finances { .. } | Redo::Manager(_) | Redo::Renew { .. }) || is_deal(r);
+        let mine = self.managed_team;
+        let supported = |r: &Redo| match r {
+            Redo::Finances { .. } | Redo::Manager(_) | Redo::Renew { .. } | Redo::Loan(_) => true,
+            // The contract a deal needs is only known for your own players and signings.
+            Redo::Transfer(req) => Some(req.dest) == mine || Some(req.source) == mine.map(Source::Club),
+            _ => false,
+        };
         if let Some(op) = pending.iter().find(|op| !supported(&op.redo)) {
             return Err(Error::new(format!(
-                "\"{}\" can't go into the running game. Releases, league results and squad list repairs only go into \
-                 the save. Cancel it, or save it the usual way (game on the main menu).",
+                "\"{}\" can't go into the running game. Moves between other clubs, releases, league results and squad \
+                 list repairs only go into the save. Cancel it, or save it the usual way (game on the main menu).",
                 op.description
             )));
         }
@@ -1124,9 +1183,9 @@ impl MasterLeague {
         (wait_for_window && !deals::in_window(today)).then(|| deals::arrival_date(today, true))
     }
 
-    /// A transfer the game agrees and completes itself. The new contract is
-    /// the one asked for (incoming), or the one he has now (sales and moves
-    /// between other clubs keep his terms, as in the save).
+    /// A transfer to or from the managed club that the game agrees and
+    /// completes itself. The new contract is the one asked for (incoming), or
+    /// the one he has now (sales keep his terms, as in the save).
     fn live_transfer(&self, req: &TransferRequest, before: &[u8]) -> Result<live::Deal, Error> {
         let (Some(table), Some(mine)) = (self.contracts.as_ref(), self.managed_team) else {
             return Err(Error::new("First choose the club you manage."));
@@ -1143,11 +1202,10 @@ impl MasterLeague {
                 release_units(req.release_clause_eur.unwrap_or(0))?,
             ),
             _ => {
-                let club = seller.ok_or_else(|| Error::new(format!("{label} is a player without a club and can only join your club.")))?;
                 let now = table
-                    .rows(before)
+                    .contracts(before, mine)
                     .into_iter()
-                    .find(|c| c.player_id == req.player_id && c.status == crate::contracts::STATUS_CONTRACTED && c.club_index() == club as usize)
+                    .find(|c| c.player_id == req.player_id)
                     .ok_or_else(|| Error::new(format!("{label}'s contract wasn't found in the save. Nothing was written.")))?;
                 (now.salary_units, now.end, now.release_units)
             }
@@ -1297,15 +1355,17 @@ impl MasterLeague {
     }
 
     /// The listed part of a club's squad order: each of the squad indices
-    /// 0..listed once, then only unused places. `None` in any other form
-    /// (the order is then left as it is).
+    /// 0..listed once, then no place that names a player of the squad (the
+    /// game leaves indices nobody has there, or 0xFF). `None` in any other
+    /// form (the order is then left as it is).
     fn plan_order(&self, record: usize, squad: usize) -> Option<Vec<u8>> {
         let places = &self.data[record + PLAN_ORDER..][..MAX_ROSTER];
-        let listed = places.iter().position(|&x| x == PLAN_NONE).unwrap_or(MAX_ROSTER);
+        let named = |x: &u8| (*x as usize) < squad;
+        let listed = places.iter().take_while(|x| named(x)).count();
         let mut sorted = places[..listed].to_vec();
         sorted.sort_unstable();
         let indices = sorted.into_iter().eq(0..listed as u8);
-        (indices && places[listed..].iter().all(|&x| x == PLAN_NONE) && (listed == squad || (STARTING_XI..squad).contains(&listed)))
+        (indices && !places[listed..].iter().any(named) && (listed == squad || (STARTING_XI..squad).contains(&listed)))
             .then(|| places[..listed].to_vec())
     }
 
@@ -1631,13 +1691,14 @@ impl MasterLeague {
         }
     }
 
-    /// Same month/day as the club's existing contracts, `seasons` years after the game date.
+    /// Same month/day as most of the club's contracts, `seasons` years after the game date.
     pub fn contract_end_in(&self, seasons: u16) -> Date {
         let year = self.game_date.map(|d| d.year).unwrap_or_else(|| chrono::Datelike::year(&chrono::Local::now()) as u16);
         let (month, day) = match (&self.contracts, self.managed_team) {
-            (Some(t), Some(club)) => t.contracts(&self.data, club).first().map_or((6, 30), |c| (c.end.month, c.end.day)),
-            _ => (6, 30),
-        };
+            (Some(t), Some(club)) => usual_end_day(t.contracts(&self.data, club).iter().map(|c| c.end)),
+            _ => None,
+        }
+        .unwrap_or((6, 30));
         let year = (year + seasons).min(2150);
         Date::new(year, month, day).unwrap_or(Date { year, month: 6, day: 30 })
     }
@@ -1674,6 +1735,7 @@ impl MasterLeague {
         if req.fee_eur < 0 {
             return Err(Error::new("The fee can't be negative."));
         }
+        let fee_units = fee_units(req.fee_eur)?;
         let mine = self.managed_team;
         let incoming = Some(req.dest) == mine;
         let outgoing = matches!(req.source, Source::Club(i) if Some(i) == mine);
@@ -1694,9 +1756,7 @@ impl MasterLeague {
             return Err(Error::new("Player not found (or listed twice) at their current club."));
         }
         let player = chosen[0];
-        if dst_roster.len() >= MAX_ROSTER {
-            return Err(Error::new(format!("{} already has 40 players.", self.teams[req.dest].name)));
-        }
+        self.check_squad_room(req.dest)?;
         if dst_roster.iter().any(|p| p.player_id == req.player_id) {
             return Err(Error::new("The player is already at the destination club."));
         }
@@ -1719,10 +1779,13 @@ impl MasterLeague {
         let Some(today) = self.game_date else {
             return Err(Error::new("Couldn't read the in-game date from the save, so nothing was changed."));
         };
+        let label = req.name.clone().unwrap_or_else(|| format!("ID {}", req.player_id));
+        self.refuse_on_loan(&player, &label)?;
         if outgoing {
             self.refuse_agreed_deal(self.contracts.as_ref().unwrap(), &player)?;
+        } else if !incoming {
+            self.refuse_open_deal(&player, &label)?;
         }
-        let label = req.name.clone().unwrap_or_else(|| format!("ID {}", req.player_id));
         let header = format!("{label}, transfer from {} to {}", self.source_name(req.source), self.teams[req.dest].name);
         self.atomic(Redo::Transfer(req.clone()), move |g| {
             let mut parts = vec![header];
@@ -1744,7 +1807,6 @@ impl MasterLeague {
                     parts.push(format!("fee {}", fmt_eur(req.fee_eur)));
                 }
                 let units = u32::try_from(div_round_even(salary_eur, SALARY_UNIT as i64)).unwrap_or(0);
-                let fee = u32::try_from(eur_to_units(req.fee_eur)).unwrap_or(0);
                 let release = release_units(req.release_clause_eur.unwrap_or(0))?;
                 let salary = fmt_eur(units as i64 * SALARY_UNIT as i64);
                 let table = g.contracts.clone().unwrap();
@@ -1762,7 +1824,7 @@ impl MasterLeague {
                                 Source::Club(seller) => Some(u32_at(&g.data, Self::base(seller))),
                                 Source::Others => None,
                             },
-                            fee_units: fee,
+                            fee_units,
                             salary_units: units,
                             release_units: release,
                             end,
@@ -1793,6 +1855,11 @@ impl MasterLeague {
                         parts.push("joined right away (this save's transfer lists weren't recognised)".into());
                     }
                 }
+            } else if req.source == Source::Others
+                && let Some((units, end)) = g.free_agent_terms(&player, req.dest, today)
+            {
+                new_contract = Some((units, end));
+                parts.push(format!("contract until {end}"));
             }
             // The editor moves the player itself, so it also does what the game
             // does on a move: his record, the shirt numbers and "My Team".
@@ -1823,6 +1890,73 @@ impl MasterLeague {
             }
             Ok(parts.join(", "))
         })
+    }
+
+    /// Signings and loans to the managed club that are agreed and wait for
+    /// their arrival date: the game moves these players in by itself.
+    pub fn agreed_arrivals(&self) -> usize {
+        let (Some(table), Some(club)) = (&self.contracts, self.managed_team) else { return 0 };
+        let signings = table.rows(&self.data).iter().filter(|c| c.status == STATUS_AGREED && c.club_index() == club).count();
+        let loans = DealTables::locate(&self.data, table, self.layout).map_or(0, |t| t.agreed_loans_to(&self.data, table.team_ref));
+        signings + loans
+    }
+
+    /// The club whose offer for the player is still open in the game: under
+    /// negotiation, or agreed and waiting for its date.
+    pub fn club_with_open_offer(&self, player: &Player) -> Option<usize> {
+        let buyer = DealTables::locate(&self.data, self.contracts.as_ref()?, self.layout).ok()?.open_offer(&self.data, player)?;
+        Some((buyer & 0x3FFF) as usize).filter(|&i| i < self.teams.len())
+    }
+
+    /// Refuses one more player for a club whose squad is full. For the managed
+    /// club the players on their way count too: the game doesn't take a player
+    /// into a squad of 40 when his day comes, and he would be lost.
+    fn check_squad_room(&self, club: usize) -> Result<(), Error> {
+        let (name, squad) = (&self.teams[club].name, self.club_roster(club).len());
+        let arriving = if Some(club) == self.managed_team { self.agreed_arrivals() } else { 0 };
+        match arriving {
+            _ if squad + arriving < MAX_ROSTER => Ok(()),
+            0 => Err(Error::new(format!("{name} already has 40 players."))),
+            _ => Err(Error::new(format!(
+                "{name} has {squad} players and {arriving} more on the way, and a squad holds 40. Sell or release a player first."
+            ))),
+        }
+    }
+
+    /// Refuses a player who is on loan: the game sends him back to the club
+    /// his record names, whatever squad he is in by then.
+    fn refuse_on_loan(&self, player: &Player, label: &str) -> Result<(), Error> {
+        let Some(loan) = self.loan_of(player) else { return Ok(()) };
+        let from = loan.from.map_or_else(|| "another club".to_string(), |i| self.teams[i].name.clone());
+        let until = loan.until.map(|d| format!(" until {d}")).unwrap_or_default();
+        Err(Error::new(format!("{label} is on loan from {from}{until}. The game ends the loan, not the editor, and he can only move after that.")))
+    }
+
+    /// Refuses to move a player between other clubs while the game has a
+    /// negotiation or deal open for him: it would still take him from the club
+    /// he left and list him at two clubs.
+    fn refuse_open_deal(&self, player: &Player, label: &str) -> Result<(), Error> {
+        let Some(table) = &self.contracts else { return Ok(()) };
+        let offer = |t: DealTables| t.open_offer(&self.data, player).is_some();
+        if table.find(&self.data, player).is_empty() && !DealTables::locate(&self.data, table, self.layout).is_ok_and(offer) {
+            return Ok(());
+        }
+        Err(Error::new(format!("{label} has an open negotiation or deal in this career. Finish or cancel that first.")))
+    }
+
+    /// Salary units and contract end for a free agent the editor moves to
+    /// another club, where the game always gives him a contract: his last
+    /// salary, until the day that club's contracts end. `None` when his
+    /// contract still runs (a player of a club outside the game).
+    fn free_agent_terms(&self, player: &Player, club: usize, today: Date) -> Option<(u32, Date)> {
+        let record = self.record_of(player)?;
+        if contract_end(record).is_some_and(|end| end > today) {
+            return None;
+        }
+        let ends = self.club_roster(club).into_iter().filter_map(|p| self.record_of(&p).and_then(contract_end));
+        let (month, day) = usual_end_day(ends).unwrap_or((6, 30));
+        let first = (today.year..).find(|&y| Date::new(y, month, day).is_some_and(|d| today.months_until(d) >= FIRST_END_MONTHS))?;
+        Some((u32_at(record, playerdb::R_SALARY), Date::new(first + FREE_AGENT_SEASONS - 1, month, day)?))
     }
 
     /// Managed club, its contract table and the in-game date, needed to edit contracts.
@@ -1861,10 +1995,7 @@ impl MasterLeague {
         if pay && let Some(e) = &self.finance_error {
             return Err(Error::new(format!("{e} The loan fee can't be applied, so nothing was changed.")));
         }
-        let fee_units = u32::try_from(eur_to_units(req.fee_eur))
-            .ok()
-            .filter(|u| *u < 0x8000_0000)
-            .ok_or_else(|| Error::new("The fee is too high for the game."))?;
+        let fee_units = fee_units(req.fee_eur)?;
         let (from, to) = if req.outgoing { (mine, req.club) } else { (req.club, mine) };
         let chosen: Vec<Player> = self.club_roster(from).into_iter().filter(|p| p.player_id == req.player_id).collect();
         if chosen.len() != 1 {
@@ -1874,12 +2005,12 @@ impl MasterLeague {
         if self.club_of(req.player_id) != [from] {
             return Err(Error::new("The player is listed at more than one club."));
         }
-        if self.club_roster(to).len() >= MAX_ROSTER {
-            return Err(Error::new(format!("{} already has 40 players.", self.teams[to].name)));
-        }
+        self.check_squad_room(to)?;
+        let label = req.name.clone().unwrap_or_else(|| format!("ID {}", req.player_id));
+        self.refuse_on_loan(&player, &label)?;
         if req.outgoing {
             if self.contract_of(&player).is_none() {
-                return Err(Error::new("Only players under contract with your club can be loaned out (not players on loan)."));
+                return Err(Error::new("Only players under contract with your club can be loaned out."));
             }
             self.refuse_agreed_deal(&table, &player)?;
         } else if !table.find(&self.data, &player).is_empty() {
@@ -1901,7 +2032,6 @@ impl MasterLeague {
             today,
             arrival,
         };
-        let label = req.name.clone().unwrap_or_else(|| format!("ID {}", req.player_id));
         let header = format!(
             "{label} on loan from {} to {} until {}, moves {arrival}",
             self.teams[from].name, self.teams[to].name, req.loan_end
@@ -2241,16 +2371,53 @@ impl MasterLeague {
         Ok((out, check))
     }
 
-    /// Write the edited save. Overwriting backs up the current file first.
-    pub fn write(&mut self, target: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>), Error> {
-        if self.history.is_empty() {
-            return Err(Error::new("There are no changes yet."));
+    /// Whether the save file holds something else than what was opened or last
+    /// written here: normally a career that went on in the game and was saved
+    /// there. A missing or unreadable file is no newer save.
+    pub fn changed_on_disk(&self) -> bool {
+        let mut now = vec![0u8; HEADERS];
+        let read = std::fs::File::open(&self.path).and_then(|mut f| f.read_exact(&mut now));
+        match read {
+            Ok(()) => now != self.on_disk,
+            // Shorter than its headers: cut off, but not what was opened.
+            Err(e) => e.kind() == std::io::ErrorKind::UnexpectedEof,
         }
-        let (out, written) = self.build_save()?;
+    }
+
+    /// Whether `target` is the opened save, also under another spelling of its path.
+    fn is_own_file(&self, target: &Path) -> bool {
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        target == self.path || real(target).is_some_and(|t| real(&self.path) == Some(t))
+    }
+
+    /// Write the edited save. Overwriting backs up the current file first.
+    /// The opened save isn't overwritten when it changed since (`changed_on_disk`).
+    pub fn write(&mut self, target: Option<&Path>) -> Result<(PathBuf, Option<PathBuf>), Error> {
         let target = match target {
             Some(t) => std::path::absolute(t).map_err(|e| Error::new(e.to_string()))?,
             None => self.path.clone(),
         };
+        if self.is_own_file(&target) && self.changed_on_disk() {
+            return Err(Error::new(
+                "The save file changed since you opened it, probably because you saved in the game. Nothing was written. \
+                 Open the save again and redo your changes, or save them as another file.",
+            ));
+        }
+        self.write_file(target)
+    }
+
+    /// Write the edited save over the opened one although that changed since
+    /// (`changed_on_disk`); the newer file is backed up like any other.
+    pub fn write_over_newer(&mut self) -> Result<(PathBuf, Option<PathBuf>), Error> {
+        self.write_file(self.path.clone())
+    }
+
+    fn write_file(&mut self, target: PathBuf) -> Result<(PathBuf, Option<PathBuf>), Error> {
+        if self.history.is_empty() {
+            return Err(Error::new("There are no changes yet."));
+        }
+        let (out, written) = self.build_save()?;
+        let same = self.is_own_file(&target);
         let io = |e: std::io::Error| Error::new(format!("Couldn't write the file ({e})."));
         let mut backup = None;
         if target.exists() {
@@ -2261,14 +2428,11 @@ impl MasterLeague {
             std::fs::copy(&target, &file).map_err(io)?;
             backup = Some(file);
         }
-        let mut tmp = target.clone().into_os_string();
-        tmp.push(".tmp");
-        std::fs::write(&tmp, &out).map_err(io)?;
-        std::fs::rename(&tmp, &target).map_err(io)?;
-        let same = target == self.path;
+        replace_file(&target, &out).map_err(io)?;
         if same {
             // The file on disk is now the base: tables after the player records
             // may have moved, so they are found again.
+            self.on_disk = out[..HEADERS].to_vec();
             self.data = written.data.clone();
             self.save = written;
             self.history.clear();
@@ -2282,5 +2446,25 @@ impl MasterLeague {
             }
         }
         Ok((target, backup))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_cant_be_replaced_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("boardroom-replace-{}", std::process::id()));
+        let (file, taken) = (dir.join("save"), dir.join("taken"));
+        std::fs::create_dir_all(taken.join("inside")).unwrap();
+        replace_file(&file, b"old").unwrap();
+        replace_file(&file, b"new").unwrap();
+        // A folder with something in it can't be replaced by a file.
+        assert!(replace_file(&taken, b"new").is_err());
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!((std::fs::read(&file).unwrap(), left), (b"new".to_vec(), vec!["save".into(), "taken".into()]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
